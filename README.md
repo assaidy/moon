@@ -98,7 +98,8 @@ projects that want a productive framework without hidden runtime machinery.
   details and a default JSON error handler.
 - **Codecs** for JSON, XML and MessagePack, plus a `Codec` interface for custom
   formats.
-- **Typed dependencies** registered on the app and retrieved in handlers.
+- **Typed dependencies** registered on the app or by services and retrieved in
+  handlers.
 - **Managed services** with ordered start/stop and automatic cleanup during
   shutdown.
 - **Request logging** with pluggable per-request entries.
@@ -810,7 +811,8 @@ Use `ctx.Deadline`, `ctx.Done`, `ctx.Err` and `ctx.Value` as usual.
 
 ### Dependencies
 
-Dependencies are typed values registered on the app and retrieved in handlers:
+Dependencies are typed values registered on the app or by services and
+retrieved in handlers:
 
 ```go
 app.AddDependency(logger)
@@ -823,13 +825,14 @@ app.MapGet("/users", func(ctx *moon.Context) error {
 })
 ```
 
-- The lookup key is the concrete type of the registered value.
+- The lookup key is the registered type.
 - Registering the same type again panics.
 - `AddDependency` panics on a nil value (including a typed nil).
 - `GetDependency[T]` panics when no dependency of type `T` was registered.
 
-Dependencies are stored in a plain map and are not protected by a mutex.
-Register them during setup, before serving requests.
+Dependencies are stored in a `sync.Map`, so they are safe to read and write
+concurrently. Services add and remove dependencies while they run; see
+[Services](#services).
 
 ### Services
 
@@ -838,103 +841,124 @@ A service is a managed background resource with a lifecycle:
 ```go
 type Service interface {
     Name() string
-    Start() error
-    Stop() error
+    Start(dependencies *moon.DependencyContainer) error
+    Stop(dependencies *moon.DependencyContainer) error
     IsReady() bool
 }
 ```
 
-Register a constructor with `AddService`:
+The app only manages service lifecycle: it constructs, starts and stops
+services in order. Services are not exposed to handlers directly, so a handler
+can never call `Start` or `Stop`. Instead, a service registers its public
+interface in `Start`, and removes it in `Stop`:
 
 ```go
-app.AddService(func(_ moon.Injected) *BillingService {
-    return NewBillingService(cfg.BillingURL)
-})
-```
+package billing
 
-A service package can return a `moon.ServiceConstructor` from its `New`
-function, so registration stays short:
+// Service is the public interface handlers use. It has no lifecycle methods.
+type Service interface {
+    Charge(amount int) error
+}
 
-```go
-func NewBilling(url string) moon.ServiceConstructor[*BillingService] {
-    return func(moon.Injected) *BillingService {
-        return &BillingService{url: url}
+type impl struct {
+    url string
+}
+
+func New(url string) moon.ServiceConstructor {
+    return func(_ *moon.DependencyContainer) moon.Service {
+        return &impl{url: url}
     }
 }
 
-app.AddService(NewBilling(cfg.BillingURL))
+func (me *impl) Name() string { return "billing" }
+
+func (me *impl) Start(dependencies *moon.DependencyContainer) error {
+    dependencies.Set(Service(me))
+    return nil
+}
+
+func (me *impl) Stop(dependencies *moon.DependencyContainer) error {
+    dependencies.Delete[Service]()
+    return nil
+}
+
+func (me *impl) IsReady() bool { return true }
+
+func (me *impl) Charge(amount int) error {
+    // ...
+    return nil
+}
 ```
 
-`AddService` also accepts any function type with the same signature, so a
-service-local constructor type works too.
+The service implementation stays private, and the public interface exposes only
+the methods handlers need, so handlers cannot call `Start` or `Stop`.
+
+Register the constructor with `AddService`:
+
+```go
+app.AddService(billing.New(cfg.BillingURL))
+```
+
+The constructor returns `moon.Service`, so the service package keeps its
+concrete implementation private. `AddService` also accepts any function type
+with the same signature, so a service-local constructor type works too.
 
 `AddService` does not construct the service immediately. Constructors run when
 services are started (through `App.Start` or `App.StartServices`), in
-registration order. The `Injected` argument gives a constructor access to
-registered dependencies through `GetDependency` and to services that have
-already started through `GetService`, so later services can depend on earlier
-ones:
+registration order. The `*moon.DependencyContainer` passed to the constructor,
+`Start` and `Stop` is the same container used by `Context.GetDependency`. A
+constructor can read dependencies registered by the app or by services that
+have already started:
 
 ```go
 app.AddDependency(cfg)
-app.AddService(func(injected moon.Injected) *Database {
-    return NewDatabase(injected.GetDependency[Config]().DatabaseURL)
+app.AddService(func(dependencies *moon.DependencyContainer) moon.Service {
+    return NewDatabase(dependencies.Get[Config]().DatabaseURL) // registers *sql.DB after start
 })
-app.AddService(func(injected moon.Injected) *BillingService {
-    return NewBillingService(
-        injected.GetDependency[Config]().BillingURL,
-        injected.GetService[*Database]().Pool(),
+app.AddService(func(dependencies *moon.DependencyContainer) moon.Service {
+    return NewBilling(
+        dependencies.Get[Config]().BillingURL,
+        dependencies.Get[*sql.DB](),
     )
 })
 ```
 
-The same lookups can live inside a constructor returned by `New`:
+Only services that have already started can have registered their dependencies,
+so registration order is dependency order. Register dependencies that are not
+tied to a service lifecycle with `App.AddDependency` before starting services.
+
+`Set` registers a value under type `T`. The type is usually inferred from the
+value; convert the value to an interface to register it under that interface.
+`Get[T]` retrieves the value registered for `T`. `Set` panics when the value is
+nil or when the type is already registered. `Get` panics when no dependency of
+that type is registered.
+`Delete[T]` is a no-op when the type is not registered. The container is backed
+by a `sync.Map`, so services can add and remove dependencies while requests are
+being served.
+
+Retrieve a service through its public interface in a handler:
 
 ```go
-func NewBilling() moon.ServiceConstructor[*BillingService] {
-    return func(injected moon.Injected) *BillingService {
-        return &BillingService{
-            url:  injected.GetDependency[Config]().BillingURL,
-            pool: injected.GetService[*Database]().Pool(),
-        }
-    }
-}
-
-app.AddService(NewBilling())
+billing := ctx.GetDependency[billing.Service]()
 ```
 
-`AddService` panics when the constructor is nil or when a service of the same
-concrete type is already registered. The constructor's return type is the
-service type used by `GetService`. A constructor that returns nil causes
-`StartServices` to panic.
-
-Services are started by `App.Start`, or explicitly by `App.StartServices` when
-testing without listening. They are stopped by `App.Shutdown` or explicitly by
-`App.StopServices`. Starting services again skips those that are already
-started, so their constructors do not run again. A successfully stopped service
-is constructed and started again on the next start.
-
-Retrieve a started service in a handler:
-
-```go
-billing := ctx.GetService[*BillingService]()
-```
-
-`GetService` panics when no service of that type was registered, or when it was
-registered but never successfully started. The same rules apply inside
-constructors through `Injected.GetService`; only earlier services that have
-started are visible. `Injected.GetDependency` follows the same rules as
-`Context.GetDependency`.
+There is no `GetService`: services are just dependencies whose lifecycle the app
+manages. This keeps the service implementation private and prevents handlers
+from starting or stopping it.
 
 Lifecycle details:
 
-- If any service fails to start, all services started so far are stopped and no
-  service remains visible to `GetService`; the start error is returned.
-- Services stop in reverse registration order, so services that depend on
-  earlier services stop before their dependencies.
+- Services start in registration order and stop in reverse registration order,
+  so services that depend on earlier services stop before their dependencies.
+- If any service fails to start, services started so far are stopped and
+  discarded; the failing service itself is not stopped. Stop methods receive the
+  container, so services that did start can remove the dependencies they
+  registered.
 - A service that fails to stop is logged and remains marked as started.
-- `CheckServicesReadiness(services...)` reports whether every given service is
-  non-nil and currently ready.
+- Starting services again skips those that are already started, so their
+  constructors do not run again. A successfully stopped service is constructed
+  and started again on the next start.
+- A constructor that returns nil causes `StartServices` to panic.
 - `App.CheckServicesReadiness()` reports whether every registered service has
   started and is ready, and returns true when no services are registered.
 
@@ -942,9 +966,7 @@ For tests:
 
 ```go
 app := moon.New()
-app.AddService(func(_ moon.Injected) *BillingService {
-    return testBilling
-})
+app.AddService(billing.New(cfg.BillingURL))
 
 if err := app.StartServices(); err != nil {
     t.Fatalf("start services: %v", err)
@@ -1451,12 +1473,15 @@ pointers, unsafe pointers, interfaces and slices, including typed nils.
 - Locals are per-request and are not synchronized; use them from the sequential
   handler chain.
 - App state uses `sync.Map` and is safe for concurrent access.
-- Dependencies are a plain map; configure them before serving.
+- Dependencies use `sync.Map` and are safe to add and remove while serving.
+  Services do this in `Start` and `Stop`.
 - Routing and middleware registration is not safe concurrently with requests.
 - Request logging entries are protected by a mutex when appended, and each request
   uses a snapshot taken when it starts.
 - Services own their own concurrency and must implement `Start`, `Stop` and
-  `IsReady` safely for the way the app invokes them.
+  `IsReady` safely for the way the app invokes them. `Start` and `Stop` receive
+  the dependency container so they can register and remove their own
+  dependencies.
 
 ### Response buffering and streaming
 

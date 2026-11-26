@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -27,7 +26,7 @@ type App struct {
 	nextRoutingOrder atomic.Int64
 
 	state        sync.Map
-	dependencies map[reflect.Type]any
+	dependencies *DependencyContainer
 	services     []serviceInfo
 
 	rleMutex sync.RWMutex
@@ -76,7 +75,7 @@ func New(opts ...AppOption) *App {
 			Protocols:                    options.protocols,
 			DisableClientPriority:        !options.clientPriority,
 		},
-		dependencies: make(map[reflect.Type]any),
+		dependencies: &DependencyContainer{},
 		options:      options,
 	}
 
@@ -430,10 +429,11 @@ func WithPassLocalsToContext(b bool) AppOption {
 
 // Test dispatches request through the app without listening on a port.
 //
-// Services are not started automatically. When handlers depend on services,
-// start them explicitly with [App.StartServices] and stop them with
-// [App.StopServices], e.g. TestMain or t.Cleanup setups. [Context.GetService]
-// panics for services that were registered but never successfully started:
+// Services are not started automatically. When handlers depend on dependencies
+// registered by services, start them explicitly with [App.StartServices] and
+// stop them with [App.StopServices], e.g. TestMain or t.Cleanup setups.
+// [Context.GetDependency] panics for dependencies that services register only
+// after they start:
 //
 //	if err := app.StartServices(); err != nil {
 //		t.Fatalf("failed to start services: %v", err)

@@ -10,6 +10,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type stubServiceAAPI interface {
+	AValue() string
+}
+
+type stubServiceBAPI interface {
+	BValue() string
+}
+
 type stubBase struct {
 	name       string
 	ready      bool
@@ -24,12 +32,12 @@ func (s *stubBase) Name() string { return s.name }
 
 func (s *stubBase) IsReady() bool { return s.ready }
 
-func (s *stubBase) Start() error {
+func (s *stubBase) Start(*DependencyContainer) error {
 	s.startCalls.Add(1)
 	return s.startErr
 }
 
-func (s *stubBase) Stop() error {
+func (s *stubBase) Stop(*DependencyContainer) error {
 	s.stopCalls.Add(1)
 	if s.stopOrder != nil {
 		*s.stopOrder = append(*s.stopOrder, s.name)
@@ -40,36 +48,59 @@ func (s *stubBase) Stop() error {
 type stubServiceA struct{ *stubBase }
 type stubServiceB struct{ *stubBase }
 
+func (s *stubServiceA) AValue() string { return s.name }
+func (s *stubServiceB) BValue() string { return s.name }
+
+func (s *stubServiceA) Start(dependencies *DependencyContainer) error {
+	if err := s.stubBase.Start(dependencies); err != nil {
+		return err
+	}
+	dependencies.Set(stubServiceAAPI(s))
+	return nil
+}
+
+func (s *stubServiceA) Stop(dependencies *DependencyContainer) error {
+	err := s.stubBase.Stop(dependencies)
+	dependencies.Delete[stubServiceAAPI]()
+	return err
+}
+
+func (s *stubServiceB) Start(dependencies *DependencyContainer) error {
+	if err := s.stubBase.Start(dependencies); err != nil {
+		return err
+	}
+	dependencies.Set(stubServiceBAPI(s))
+	return nil
+}
+
+func (s *stubServiceB) Stop(dependencies *DependencyContainer) error {
+	err := s.stubBase.Stop(dependencies)
+	dependencies.Delete[stubServiceBAPI]()
+	return err
+}
+
 func newStubA() *stubServiceA { return &stubServiceA{&stubBase{name: "a", ready: true}} }
 func newStubB() *stubServiceB { return &stubServiceB{&stubBase{name: "b", ready: true}} }
 
-func staticService[T Service](service T) ServiceConstructor[T] {
-	return func(Injected) T { return service }
+func staticService(service Service) ServiceConstructor {
+	return func(*DependencyContainer) Service { return service }
 }
 
-func TestService_AddGet(t *testing.T) {
+func TestService_AddService(t *testing.T) {
 	t.Run("nil constructor panics", func(t *testing.T) {
 		app := New()
 		require.PanicsWithValue(t, "service constructor cannot be nil", func() {
-			app.AddService(ServiceConstructor[*stubServiceA](nil))
-		})
-	})
-
-	t.Run("duplicate type panics", func(t *testing.T) {
-		app := New()
-		app.AddService(staticService(newStubA()))
-		require.PanicsWithValue(t, "service of type: *moon.stubServiceA is already registered", func() {
-			app.AddService(staticService(newStubA()))
+			app.AddService(ServiceConstructor(nil))
 		})
 	})
 
 	t.Run("factory constructor is registered", func(t *testing.T) {
-		type constructor func(Injected) *stubServiceA
+		type constructor func(*DependencyContainer) Service
 
 		app := New()
 		svc := newStubA()
 		newService := func() constructor {
-			return func(Injected) *stubServiceA { return svc }
+			return func(*DependencyContainer) Service { return svc }
 		}
 
 		app.AddService(newService())
@@ -77,121 +108,77 @@ func TestService_AddGet(t *testing.T) {
 		t.Cleanup(app.StopServices)
 
 		app.Map(http.MethodGet, "/", func(ctx *Context) error {
-			require.Same(t, svc, ctx.GetService[*stubServiceA]())
-			return nil
-		})
-		app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
-	})
-
-	t.Run("get before start panics", func(t *testing.T) {
-		app := New()
-		app.AddService(staticService(newStubA()))
-
-		app.Map(http.MethodGet, "/", func(ctx *Context) error {
-			require.Panics(t, func() { ctx.GetService[*stubServiceA]() })
-			return nil
-		})
-		app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
-	})
-
-	t.Run("get after start returns instance", func(t *testing.T) {
-		app := New()
-		svc := newStubA()
-		app.AddService(staticService(svc))
-		require.NoError(t, app.StartServices())
-		t.Cleanup(app.StopServices)
-
-		app.Map(http.MethodGet, "/", func(ctx *Context) error {
-			require.Same(t, svc, ctx.GetService[*stubServiceA]())
-			return nil
-		})
-		app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
-	})
-
-	t.Run("missing type panics", func(t *testing.T) {
-		app := New()
-		app.Map(http.MethodGet, "/", func(ctx *Context) error {
-			require.Panics(t, func() { ctx.GetService[*stubServiceA]() })
+			require.Same(t, svc, ctx.GetDependency[stubServiceAAPI]())
 			return nil
 		})
 		app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
 	})
 }
 
-func TestInjected_GetService(t *testing.T) {
-	t.Run("zero value panics", func(t *testing.T) {
-		require.PanicsWithValue(t, "Injected must be supplied by moon", func() {
-			Injected{}.GetService[*stubServiceA]()
+func TestService_DependencyLifecycle(t *testing.T) {
+	app := New()
+	svc := newStubA()
+	app.AddService(staticService(svc))
+
+	app.Map(http.MethodGet, "/before", func(ctx *Context) error {
+		require.PanicsWithValue(t, "dependency not found: moon.stubServiceAAPI", func() {
+			ctx.GetDependency[stubServiceAAPI]()
 		})
+		return nil
 	})
+	app.Test(httptest.NewRequest(http.MethodGet, "/before", nil))
 
-	t.Run("constructor gets earlier started service", func(t *testing.T) {
-		app := New()
-		a, b := newStubA(), newStubB()
-		app.AddService(staticService(a))
-		app.AddService(func(injected Injected) *stubServiceB {
-			require.Same(t, a, injected.GetService[*stubServiceA]())
-			return b
-		})
+	require.NoError(t, app.StartServices())
 
-		require.NoError(t, app.StartServices())
-		t.Cleanup(app.StopServices)
-
-		app.Map(http.MethodGet, "/", func(ctx *Context) error {
-			require.Same(t, a, ctx.GetService[*stubServiceA]())
-			require.Same(t, b, ctx.GetService[*stubServiceB]())
-			return nil
-		})
-		app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+	app.Map(http.MethodGet, "/started", func(ctx *Context) error {
+		require.Same(t, svc, ctx.GetDependency[stubServiceAAPI]())
+		return nil
 	})
+	app.Test(httptest.NewRequest(http.MethodGet, "/started", nil))
 
-	t.Run("constructor cannot get later unstarted service", func(t *testing.T) {
-		app := New()
-		app.AddService(func(injected Injected) *stubServiceA {
-			require.PanicsWithValue(t, "service didn't start: *moon.stubServiceB", func() {
-				injected.GetService[*stubServiceB]()
-			})
-			return newStubA()
+	app.StopServices()
+
+	app.Map(http.MethodGet, "/stopped", func(ctx *Context) error {
+		require.PanicsWithValue(t, "dependency not found: moon.stubServiceAAPI", func() {
+			ctx.GetDependency[stubServiceAAPI]()
 		})
-		app.AddService(staticService(newStubB()))
-
-		require.NoError(t, app.StartServices())
-		t.Cleanup(app.StopServices)
+		return nil
 	})
+	app.Test(httptest.NewRequest(http.MethodGet, "/stopped", nil))
 }
 
-type stubReadiness struct {
-	name  string
-	ready bool
+func TestServiceConstructor_GetsEarlierService(t *testing.T) {
+	app := New()
+	a, b := newStubA(), newStubB()
+	app.AddService(staticService(a))
+	app.AddService(func(dependencies *DependencyContainer) Service {
+		require.Same(t, a, dependencies.Get[stubServiceAAPI]())
+		return b
+	})
+
+	require.NoError(t, app.StartServices())
+	t.Cleanup(app.StopServices)
+
+	app.Map(http.MethodGet, "/", func(ctx *Context) error {
+		require.Same(t, a, ctx.GetDependency[stubServiceAAPI]())
+		require.Same(t, b, ctx.GetDependency[stubServiceBAPI]())
+		return nil
+	})
+	app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
 }
 
-func (s stubReadiness) Name() string { return s.name }
-func (s stubReadiness) Start() error { return nil }
-func (s stubReadiness) Stop() error  { return nil }
-func (s stubReadiness) IsReady() bool {
-	return s.ready
-}
-
-func TestCheckServicesReadiness(t *testing.T) {
-	newReady := func(ready bool) stubReadiness {
-		return stubReadiness{name: "s", ready: ready}
-	}
-
-	t.Run("no services", func(t *testing.T) {
-		require.True(t, CheckServicesReadiness())
+func TestServiceConstructor_CannotGetLaterService(t *testing.T) {
+	app := New()
+	app.AddService(func(dependencies *DependencyContainer) Service {
+		require.PanicsWithValue(t, "dependency not found: moon.stubServiceBAPI", func() {
+			dependencies.Get[stubServiceBAPI]()
+		})
+		return newStubA()
 	})
+	app.AddService(staticService(newStubB()))
 
-	t.Run("all ready", func(t *testing.T) {
-		require.True(t, CheckServicesReadiness(newReady(true), newReady(true)))
-	})
-
-	t.Run("one not ready", func(t *testing.T) {
-		require.False(t, CheckServicesReadiness(newReady(true), newReady(false)))
-	})
-
-	t.Run("nil service", func(t *testing.T) {
-		require.False(t, CheckServicesReadiness(newReady(true), nil))
-	})
+	require.NoError(t, app.StartServices())
+	t.Cleanup(app.StopServices)
 }
 
 func TestApp_CheckServicesReadiness(t *testing.T) {
@@ -259,8 +246,8 @@ func TestService_StartStop(t *testing.T) {
 		require.Equal(t, int32(0), b.stopCalls.Load())
 
 		app.Map(http.MethodGet, "/", func(ctx *Context) error {
-			require.Same(t, a, ctx.GetService[*stubServiceA]())
-			require.Same(t, b, ctx.GetService[*stubServiceB]())
+			require.Same(t, a, ctx.GetDependency[stubServiceAAPI]())
+			require.Same(t, b, ctx.GetDependency[stubServiceBAPI]())
 			return nil
 		})
 		app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
@@ -270,7 +257,7 @@ func TestService_StartStop(t *testing.T) {
 		app := New()
 		a := newStubA()
 		buildCalls := 0
-		app.AddService(func(Injected) *stubServiceA {
+		app.AddService(func(*DependencyContainer) Service {
 			buildCalls++
 			return a
 		})
@@ -290,7 +277,7 @@ func TestService_StartStop(t *testing.T) {
 	t.Run("stopped services are constructed and started again", func(t *testing.T) {
 		app := New()
 		var built []*stubServiceA
-		app.AddService(func(Injected) *stubServiceA {
+		app.AddService(func(*DependencyContainer) Service {
 			svc := newStubA()
 			built = append(built, svc)
 			return svc
@@ -310,9 +297,9 @@ func TestService_StartStop(t *testing.T) {
 
 	t.Run("nil service from constructor panics", func(t *testing.T) {
 		app := New()
-		app.AddService(func(Injected) *stubServiceA { return nil })
+		app.AddService(func(*DependencyContainer) Service { return nil })
 
-		require.PanicsWithValue(t, "service constructor returned nil: *moon.stubServiceA", func() {
+		require.PanicsWithValue(t, "service constructor returned nil at index: 0", func() {
 			_ = app.StartServices()
 		})
 	})
@@ -329,20 +316,19 @@ func TestService_StartStop(t *testing.T) {
 		require.ErrorIs(t, err, startBoom)
 		require.ErrorContains(t, err, `failed to start "b" service`)
 
-		// failed service never started, never stopped, never visible
+		// failed service never started, never stopped, never registered
 		require.Equal(t, int32(1), b.startCalls.Load())
 		require.Equal(t, int32(0), b.stopCalls.Load())
 
-		// the other service was started then stopped and discarded along the abort
+		// the other service was started then stopped and cleaned up along the abort
 		require.Equal(t, int32(1), a.startCalls.Load())
 		require.Equal(t, int32(1), a.stopCalls.Load())
-
-		app.Map(http.MethodGet, "/", func(ctx *Context) error {
-			require.Panics(t, func() { ctx.GetService[*stubServiceA]() })
-			require.Panics(t, func() { ctx.GetService[*stubServiceB]() })
-			return nil
+		require.PanicsWithValue(t, "dependency not found: moon.stubServiceAAPI", func() {
+			app.dependencies.Get[stubServiceAAPI]()
 		})
-		app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+		require.PanicsWithValue(t, "dependency not found: moon.stubServiceBAPI", func() {
+			app.dependencies.Get[stubServiceBAPI]()
+		})
 	})
 
 	t.Run("stop failure swallowed", func(t *testing.T) {
@@ -361,7 +347,7 @@ func TestService_StartStop(t *testing.T) {
 		app := New()
 		a := newStubA()
 		buildCalls := 0
-		app.AddService(func(Injected) *stubServiceA {
+		app.AddService(func(*DependencyContainer) Service {
 			buildCalls++
 			return a
 		})

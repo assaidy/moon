@@ -145,23 +145,13 @@ app.MapGet(health_check.ReadinessEndpoint, health_check.New(
 ))
 ```
 
-Moon services expose `IsReady`, and `moon.CheckServicesReadiness` can combine
-them. The `App` method checks every registered service that has started:
+Moon services expose `IsReady`, and `App.CheckServicesReadiness` reports
+whether every registered service has started and is ready:
 
 ```go
 app.MapGet(health_check.ReadinessEndpoint, health_check.New(
     health_check.WithProbe(func(ctx *moon.Context) bool {
         return app.CheckServicesReadiness()
-    }),
-))
-```
-
-To check a specific set of services instead, pass them explicitly:
-
-```go
-app.MapGet(health_check.ReadinessEndpoint, health_check.New(
-    health_check.WithProbe(func(ctx *moon.Context) bool {
-        return moon.CheckServicesReadiness(db, cache, queue)
     }),
 ))
 ```
@@ -207,25 +197,24 @@ app.MapGet(health_check.ReadinessEndpoint, health_check.New(
 
 ```go
 app.AddDependency(cfg)
-app.AddService(func(_ moon.Injected) *Database {
-    return NewDb(cfg.DbUrl)
-})
+app.AddService(NewDb(cfg.DbUrl))
 
 app.MapGet(health_check.ReadinessEndpoint, health_check.New(
     health_check.WithProbe(func(ctx *moon.Context) bool {
         if !ctx.GetDependency[Config]().HealthChecksEnabled {
             return true
         }
-        return ctx.GetService[*Database]().IsReady()
+        return app.CheckServicesReadiness()
     }),
 ))
 ```
 
 `AddService` registers a constructor that runs when services start, in
-registration order. Its `Injected` argument can retrieve registered dependencies
-and earlier started services. `GetService` panics if no service of that type was
-registered or if it was registered but never started. In tests, call
-`app.StartServices()` before exercising handlers that use services.
+registration order. Its `*moon.DependencyContainer` argument can retrieve
+dependencies registered by the app and by earlier services.
+`App.CheckServicesReadiness` reports whether every registered service has
+started and is ready. In tests, call `app.StartServices()` before exercising
+handlers that use services.
 
 ### Kubernetes-style probes
 

@@ -94,27 +94,80 @@ func TestDependency(t *testing.T) {
 
 	t.Run("nil panics", func(t *testing.T) {
 		app := New()
-		require.Panics(t, func() { app.AddDependency(nil) })
 		require.Panics(t, func() { app.AddDependency((*testDB)(nil)) })
 	})
 }
 
-func TestInjected_GetDependency(t *testing.T) {
-	type config struct{ dsn string }
+func TestDependencyContainer(t *testing.T) {
+	type database struct{ dsn string }
 
-	t.Run("zero value panics", func(t *testing.T) {
-		require.PanicsWithValue(t, "Injected must be supplied by moon", func() {
-			Injected{}.GetDependency[config]()
+	t.Run("set registers concrete type", func(t *testing.T) {
+		var dependencies DependencyContainer
+		db := &database{dsn: "postgres://localhost"}
+
+		dependencies.Set(db)
+
+		require.Same(t, db, dependencies.Get[*database]())
+	})
+
+	t.Run("set under interface type", func(t *testing.T) {
+		var dependencies DependencyContainer
+		svc := newStubA()
+
+		dependencies.Set(stubServiceAAPI(svc))
+
+		require.Same(t, svc, dependencies.Get[stubServiceAAPI]())
+		require.PanicsWithValue(t, "dependency not found: *moon.stubServiceA", func() {
+			dependencies.Get[*stubServiceA]()
 		})
 	})
+
+	t.Run("duplicate type panics", func(t *testing.T) {
+		var dependencies DependencyContainer
+		dependencies.Set("a")
+
+		require.PanicsWithValue(t, "dependency of type: string is already registered", func() {
+			dependencies.Set("b")
+		})
+	})
+
+	t.Run("delete removes dependency", func(t *testing.T) {
+		var dependencies DependencyContainer
+		dependencies.Set("a")
+
+		dependencies.Delete[string]()
+
+		require.PanicsWithValue(t, "dependency not found: string", func() {
+			dependencies.Get[string]()
+		})
+	})
+
+	t.Run("delete missing is a no-op", func(t *testing.T) {
+		var dependencies DependencyContainer
+		require.NotPanics(t, func() { dependencies.Delete[string]() })
+	})
+
+	t.Run("nil panics", func(t *testing.T) {
+		var dependencies DependencyContainer
+		require.PanicsWithValue(t, "dependency cannot be nil", func() {
+			dependencies.Set((*database)(nil))
+		})
+		require.PanicsWithValue(t, "dependency cannot be nil", func() {
+			dependencies.Set[any](nil)
+		})
+	})
+}
+
+func TestServiceConstructor_Dependencies(t *testing.T) {
+	type config struct{ dsn string }
 
 	t.Run("constructor gets registered dependency", func(t *testing.T) {
 		app := New()
 		cfg := config{dsn: "postgres://localhost"}
 		app.AddDependency(cfg)
 
-		app.AddService(func(injected Injected) *stubServiceA {
-			require.Equal(t, cfg, injected.GetDependency[config]())
+		app.AddService(func(dependencies *DependencyContainer) Service {
+			require.Equal(t, cfg, dependencies.Get[config]())
 			return newStubA()
 		})
 
@@ -124,9 +177,9 @@ func TestInjected_GetDependency(t *testing.T) {
 
 	t.Run("missing dependency panics", func(t *testing.T) {
 		app := New()
-		app.AddService(func(injected Injected) *stubServiceA {
+		app.AddService(func(dependencies *DependencyContainer) Service {
 			require.PanicsWithValue(t, "dependency not found: string", func() {
-				injected.GetDependency[string]()
+				dependencies.Get[string]()
 			})
 			return newStubA()
 		})

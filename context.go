@@ -22,10 +22,9 @@ import (
 
 // Context is the per-request handle passed to every [Handler].
 // It carries the request and response, the matched route parameters and id,
-// per-request locals, app-shared state, and the typed
-// dependencies registered on the app and services started on the app
-// (see [Context.GetDependency] and [Context.GetService]). A new Context is created for each request, so
-// locals never leak between requests.
+// per-request locals, app-shared state, and the typed dependencies registered
+// on the app or by its services (see [Context.GetDependency]). A new Context is
+// created for each request, so locals never leak between requests.
 type Context struct {
 	// request is the incoming HTTP request.
 	request *http.Request

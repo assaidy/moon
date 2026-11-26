@@ -32,6 +32,10 @@
 // [DecodeCursor]. [Info.GetCursor] returns the raw cursor query value.
 package pagination
 
+// TODO: might make query keys optin instead of optout
+// TODO: add search(filter) query
+// TODO: option for max number of unique sort key sent
+
 import (
 	"encoding/base64"
 	"encoding/json/v2"
