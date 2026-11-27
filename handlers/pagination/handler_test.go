@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -67,6 +68,26 @@ func TestNewValidationPanics(t *testing.T) {
 		{name: "default offset is negative", new: func() { New(WithDefaultOffset(-1)) }},
 		{name: "local key is empty", new: func() { New(WithLocalKey("")) }},
 		{name: "allowed sort key is empty", new: func() { New(WithAllowedSortKeys([]string{" "})) }},
+		{name: "page query key is empty", new: func() { New(WithPageQueryKey(" ")) }},
+		{name: "limit query key is empty", new: func() { New(WithLimitQueryKey("")) }},
+		{name: "offset query key is empty", new: func() { New(WithOffsetQueryKey(" ")) }},
+		{name: "sort query key is empty", new: func() { New(WithSortQueryKey("")) }},
+		{name: "cursor query key is empty", new: func() { New(WithCursorQueryKey(" ")) }},
+		{name: "search query key is empty", new: func() { New(WithSearchQueryKey("")) }},
+		{name: "max sort keys is negative", new: func() { New(WithMaxSortKeys(-1)) }},
+		{
+			name: "max sort keys exceeds allowed keys",
+			new: func() {
+				New(
+					WithAllowedSortKeys([]string{"id"}),
+					WithMaxSortKeys(2),
+				)
+			},
+		},
+		{
+			name: "max sort keys requires allowed keys",
+			new:  func() { New(WithMaxSortKeys(1)) },
+		},
 		{
 			name: "default limit below min",
 			new:  func() { New(WithMinLimit(10), WithDefaultLimit(5)) },
@@ -107,15 +128,19 @@ func TestNewValidationPanics(t *testing.T) {
 
 func TestOptionsAreNormalized(t *testing.T) {
 	h := New(
+		WithPage(true),
 		WithPageQueryKey(" p "),
 		WithDefaultPage(2),
+		WithLimit(true),
 		WithLimitQueryKey(" size "),
 		WithDefaultLimit(20),
 		WithMinLimit(5),
 		WithMaxLimit(50),
 		WithClampLimit(true),
+		WithOffset(true),
 		WithOffsetQueryKey(" start "),
 		WithDefaultOffset(40),
+		WithSort(true),
 		WithSortQueryKey(" order "),
 		WithDefaultSort([]Sort{
 			{Key: " name ", Order: " DESC "},
@@ -123,12 +148,16 @@ func TestOptionsAreNormalized(t *testing.T) {
 			{Key: " id ", Order: ""},
 		}),
 		WithAllowedSortKeys([]string{" name ", "id "}),
+		WithMaxSortKeys(2),
+		WithCursor(true),
 		WithCursorQueryKey(" token "),
+		WithSearch(true),
+		WithSearchQueryKey(" q "),
 		WithLocalKey(" app.pagination "),
 		WithSkip(func(ctx *moon.Context) bool { return false }),
 	)
 
-	resp, info, nextRan := runHandler(t, h, "/items?p=3&size=99&start=10", " app.pagination ")
+	resp, info, nextRan := runHandler(t, h, "/items?p=3&size=99&start=10&q=alice", " app.pagination ")
 	defer resp.Body.Close()
 
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -141,6 +170,7 @@ func TestOptionsAreNormalized(t *testing.T) {
 			{Key: "name", Order: OrderAscending},
 			{Key: "id", Order: OrderAscending},
 		},
+		search: "alice",
 	}, info)
 
 	resp, info, nextRan = runHandler(t, h, "/items?order=%20id%20", " app.pagination ")
@@ -149,6 +179,20 @@ func TestOptionsAreNormalized(t *testing.T) {
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.True(t, nextRan)
 	require.Equal(t, []Sort{{Key: "id", Order: OrderAscending}}, info.GetSort())
+}
+
+func TestParsingIsOptIn(t *testing.T) {
+	resp, info, nextRan := runHandler(
+		t,
+		New(),
+		"/items?page=9&limit=99&offset=9&sort=-name&cursor=bad&search=alice",
+		DefaultLocalKey,
+	)
+	defer resp.Body.Close()
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.True(t, nextRan)
+	require.Equal(t, &Info{page: 1, limit: 10, offset: 0}, info)
 }
 
 func TestHandle(t *testing.T) {
@@ -171,8 +215,35 @@ func TestHandle(t *testing.T) {
 			wantLocal: true,
 		},
 		{
+			name:      "page is parsed only when enabled",
+			handler:   New(WithPage(true)),
+			target:    "/items?page=3&limit=25&offset=50",
+			localKey:  DefaultLocalKey,
+			wantInfo:  &Info{page: 3, limit: 10, offset: 0},
+			wantNext:  true,
+			wantLocal: true,
+		},
+		{
+			name:      "limit is parsed only when enabled",
+			handler:   New(WithLimit(true)),
+			target:    "/items?page=3&limit=25&offset=50",
+			localKey:  DefaultLocalKey,
+			wantInfo:  &Info{page: 1, limit: 25, offset: 0},
+			wantNext:  true,
+			wantLocal: true,
+		},
+		{
+			name:      "offset is parsed only when enabled",
+			handler:   New(WithOffset(true)),
+			target:    "/items?page=3&limit=25&offset=50",
+			localKey:  DefaultLocalKey,
+			wantInfo:  &Info{page: 1, limit: 10, offset: 50},
+			wantNext:  true,
+			wantLocal: true,
+		},
+		{
 			name:      "page limit and offset are parsed",
-			handler:   New(),
+			handler:   New(WithPage(true), WithLimit(true), WithOffset(true)),
 			target:    "/items?page=3&limit=25&offset=50",
 			localKey:  DefaultLocalKey,
 			wantInfo:  &Info{page: 3, limit: 25, offset: 50},
@@ -181,7 +252,7 @@ func TestHandle(t *testing.T) {
 		},
 		{
 			name:      "custom local key is used",
-			handler:   New(WithLocalKey("app.pagination")),
+			handler:   New(WithPage(true), WithLocalKey("app.pagination")),
 			target:    "/items?page=2",
 			localKey:  "app.pagination",
 			wantInfo:  &Info{page: 2, limit: 10, offset: 0},
@@ -201,9 +272,10 @@ func TestHandle(t *testing.T) {
 		},
 		{
 			name: "non-skipped request is parsed",
-			handler: New(WithSkip(func(ctx *moon.Context) bool {
-				return false
-			})),
+			handler: New(
+				WithPage(true),
+				WithSkip(func(ctx *moon.Context) bool { return false }),
+			),
 			target:    "/items?page=2",
 			localKey:  DefaultLocalKey,
 			wantInfo:  &Info{page: 2, limit: 10, offset: 0},
@@ -212,7 +284,7 @@ func TestHandle(t *testing.T) {
 		},
 		{
 			name:      "limit below the minimum is clamped",
-			handler:   New(WithClampLimit(true)),
+			handler:   New(WithLimit(true), WithClampLimit(true)),
 			target:    "/items?limit=0",
 			localKey:  DefaultLocalKey,
 			wantInfo:  &Info{page: 1, limit: 1, offset: 0},
@@ -221,7 +293,7 @@ func TestHandle(t *testing.T) {
 		},
 		{
 			name:      "negative limit is clamped to the minimum",
-			handler:   New(WithClampLimit(true)),
+			handler:   New(WithLimit(true), WithClampLimit(true)),
 			target:    "/items?limit=-5",
 			localKey:  DefaultLocalKey,
 			wantInfo:  &Info{page: 1, limit: 1, offset: 0},
@@ -230,7 +302,7 @@ func TestHandle(t *testing.T) {
 		},
 		{
 			name:      "limit above the maximum is clamped",
-			handler:   New(WithClampLimit(true)),
+			handler:   New(WithLimit(true), WithClampLimit(true)),
 			target:    "/items?limit=101",
 			localKey:  DefaultLocalKey,
 			wantInfo:  &Info{page: 1, limit: 100, offset: 0},
@@ -239,7 +311,7 @@ func TestHandle(t *testing.T) {
 		},
 		{
 			name:      "limit below a custom minimum is clamped",
-			handler:   New(WithClampLimit(true), WithMinLimit(5), WithMaxLimit(20)),
+			handler:   New(WithLimit(true), WithClampLimit(true), WithMinLimit(5), WithMaxLimit(20)),
 			target:    "/items?limit=4",
 			localKey:  DefaultLocalKey,
 			wantInfo:  &Info{page: 1, limit: 5, offset: 0},
@@ -248,7 +320,7 @@ func TestHandle(t *testing.T) {
 		},
 		{
 			name:      "limit above a custom maximum is clamped",
-			handler:   New(WithClampLimit(true), WithMinLimit(5), WithMaxLimit(20)),
+			handler:   New(WithLimit(true), WithClampLimit(true), WithMinLimit(5), WithMaxLimit(20)),
 			target:    "/items?limit=99",
 			localKey:  DefaultLocalKey,
 			wantInfo:  &Info{page: 1, limit: 20, offset: 0},
@@ -275,8 +347,11 @@ func TestHandle(t *testing.T) {
 
 func TestHandleCustomQueryKeys(t *testing.T) {
 	h := New(
+		WithPage(true),
 		WithPageQueryKey("p"),
+		WithLimit(true),
 		WithLimitQueryKey("size"),
+		WithOffset(true),
 		WithOffsetQueryKey("start"),
 	)
 
@@ -288,7 +363,35 @@ func TestHandleCustomQueryKeys(t *testing.T) {
 	require.Equal(t, &Info{page: 4, limit: 12, offset: 24}, info)
 }
 
+func TestComputeOffset(t *testing.T) {
+	testCases := []struct {
+		name  string
+		page  int
+		limit int
+		want  int
+	}{
+		{name: "first page", page: 1, limit: 10, want: 0},
+		{name: "second page", page: 2, limit: 10, want: 10},
+		{name: "later page with a custom limit", page: 3, limit: 25, want: 50},
+		{name: "overflow saturates", page: math.MaxInt, limit: 2, want: math.MaxInt},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &Info{page: tc.page, limit: tc.limit}
+			require.Equal(t, tc.want, info.ComputeOffset())
+		})
+	}
+
+	require.Panics(t, func() { (&Info{page: 0, limit: 10}).ComputeOffset() })
+	require.Panics(t, func() { (&Info{page: 1, limit: 0}).ComputeOffset() })
+}
+
 func TestDisabledQueryKeys(t *testing.T) {
+	encoded, err := EncodeCursor(testCursor{ID: 42})
+	require.NoError(t, err)
+	cursor := string(encoded)
+
 	testCases := []struct {
 		name    string
 		handler moon.Handler
@@ -296,42 +399,40 @@ func TestDisabledQueryKeys(t *testing.T) {
 		want    *Info
 	}{
 		{
-			name: "all query keys disabled keeps every default",
-			handler: New(
-				WithPageQueryKey(""),
-				WithLimitQueryKey(""),
-				WithOffsetQueryKey(""),
-				WithCursorQueryKey(""),
-				WithDefaultPage(3),
-				WithDefaultLimit(25),
-				WithDefaultOffset(50),
-			),
-			target: "/items?page=99&limit=2&offset=7&cursor=bad&=x",
-			want:   &Info{page: 3, limit: 25, offset: 50},
+			name:    "page only ignores other parameters",
+			handler: New(WithPage(true)),
+			target:  "/items?page=4&limit=bad&offset=bad&cursor=bad&search=alice",
+			want:    &Info{page: 4, limit: 10, offset: 0},
 		},
 		{
-			name:    "disabled page keeps other parameters",
-			handler: New(WithPageQueryKey("")),
+			name:    "limit only ignores other parameters",
+			handler: New(WithLimit(true)),
+			target:  "/items?page=bad&limit=20&offset=bad&cursor=bad&search=alice",
+			want:    &Info{page: 1, limit: 20, offset: 0},
+		},
+		{
+			name:    "offset only ignores other parameters",
+			handler: New(WithOffset(true)),
+			target:  "/items?page=bad&limit=bad&offset=5&cursor=bad&search=alice",
+			want:    &Info{page: 1, limit: 10, offset: 5},
+		},
+		{
+			name:    "cursor only ignores other parameters",
+			handler: New(WithCursor(true)),
+			target:  "/items?page=bad&limit=bad&offset=bad&cursor=" + url.QueryEscape(cursor) + "&search=alice",
+			want:    &Info{page: 1, limit: 10, offset: 0, cursor: cursor},
+		},
+		{
+			name:    "search only ignores other parameters",
+			handler: New(WithSearch(true)),
+			target:  "/items?page=bad&limit=bad&offset=bad&cursor=bad&search=alice",
+			want:    &Info{page: 1, limit: 10, offset: 0, search: "alice"},
+		},
+		{
+			name:    "explicitly disabled page keeps other parameters",
+			handler: New(WithPage(false), WithLimit(true), WithOffset(true)),
 			target:  "/items?page=99&limit=20&offset=5",
 			want:    &Info{page: 1, limit: 20, offset: 5},
-		},
-		{
-			name:    "disabled limit keeps other parameters",
-			handler: New(WithLimitQueryKey("")),
-			target:  "/items?page=2&limit=99&offset=5",
-			want:    &Info{page: 2, limit: 10, offset: 5},
-		},
-		{
-			name:    "disabled offset keeps other parameters",
-			handler: New(WithOffsetQueryKey("")),
-			target:  "/items?page=2&limit=20&offset=99",
-			want:    &Info{page: 2, limit: 20, offset: 0},
-		},
-		{
-			name:    "disabled cursor ignores a malformed value",
-			handler: New(WithCursorQueryKey("")),
-			target:  "/items?cursor=bad&page=2",
-			want:    &Info{page: 2, limit: 10, offset: 0},
 		},
 	}
 
@@ -356,73 +457,73 @@ func TestInvalidPaginationValues(t *testing.T) {
 	}{
 		{
 			name:       "page is not an integer",
-			handler:    New(),
+			handler:    New(WithPage(true)),
 			target:     "/items?page=abc",
 			wantDetail: "page must be a valid positive integer",
 		},
 		{
 			name:       "page is zero",
-			handler:    New(),
+			handler:    New(WithPage(true)),
 			target:     "/items?page=0",
 			wantDetail: "page must be a valid positive integer",
 		},
 		{
 			name:       "page is negative",
-			handler:    New(),
+			handler:    New(WithPage(true)),
 			target:     "/items?page=-1",
 			wantDetail: "page must be a valid positive integer",
 		},
 		{
 			name:       "limit is not an integer",
-			handler:    New(),
+			handler:    New(WithLimit(true)),
 			target:     "/items?limit=abc",
 			wantDetail: "limit must be a valid integer between 1 and 100",
 		},
 		{
 			name:       "clamping does not accept non-integers",
-			handler:    New(WithClampLimit(true)),
+			handler:    New(WithLimit(true), WithClampLimit(true)),
 			target:     "/items?limit=abc",
 			wantDetail: "limit must be a valid integer between 1 and 100",
 		},
 		{
 			name:       "limit is below min",
-			handler:    New(),
+			handler:    New(WithLimit(true)),
 			target:     "/items?limit=0",
 			wantDetail: "limit must be a valid integer between 1 and 100",
 		},
 		{
 			name:       "limit is above max",
-			handler:    New(),
+			handler:    New(WithLimit(true)),
 			target:     "/items?limit=101",
 			wantDetail: "limit must be a valid integer between 1 and 100",
 		},
 		{
 			name:       "limit is negative",
-			handler:    New(),
+			handler:    New(WithLimit(true)),
 			target:     "/items?limit=-1",
 			wantDetail: "limit must be a valid integer between 1 and 100",
 		},
 		{
 			name:       "custom limit bounds are reported",
-			handler:    New(WithMinLimit(5), WithMaxLimit(20)),
+			handler:    New(WithLimit(true), WithMinLimit(5), WithMaxLimit(20)),
 			target:     "/items?limit=4",
 			wantDetail: "limit must be a valid integer between 5 and 20",
 		},
 		{
 			name:       "offset is not an integer",
-			handler:    New(),
+			handler:    New(WithOffset(true)),
 			target:     "/items?offset=abc",
 			wantDetail: "offset must be a valid non-negative integer",
 		},
 		{
 			name:       "offset is negative",
-			handler:    New(),
+			handler:    New(WithOffset(true)),
 			target:     "/items?offset=-1",
 			wantDetail: "offset must be a valid non-negative integer",
 		},
 		{
 			name:       "offset is not an integer literal",
-			handler:    New(),
+			handler:    New(WithOffset(true)),
 			target:     "/items?offset=1.5",
 			wantDetail: "offset must be a valid non-negative integer",
 		},
@@ -446,12 +547,28 @@ func TestInvalidPaginationValues(t *testing.T) {
 
 func TestSortParsing(t *testing.T) {
 	sorted := New(
-		WithSortQueryKey("sort"),
+		WithSort(true),
 		WithAllowedSortKeys([]string{"name", "id", "created_at"}),
 	)
 	sortedWithDefault := New(
-		WithSortQueryKey("sort"),
+		WithSort(true),
 		WithAllowedSortKeys([]string{"name", "id"}),
+		WithDefaultSort([]Sort{{Key: "name", Order: OrderDescending}}),
+	)
+	sortedMaxOne := New(
+		WithSort(true),
+		WithAllowedSortKeys([]string{"name", "id", "created_at"}),
+		WithMaxSortKeys(1),
+	)
+	sortedMaxZero := New(
+		WithSort(true),
+		WithAllowedSortKeys([]string{"name"}),
+		WithMaxSortKeys(0),
+	)
+	sortedMaxZeroWithDefault := New(
+		WithSort(true),
+		WithAllowedSortKeys([]string{"name"}),
+		WithMaxSortKeys(0),
 		WithDefaultSort([]Sort{{Key: "name", Order: OrderDescending}}),
 	)
 
@@ -502,6 +619,17 @@ func TestSortParsing(t *testing.T) {
 			},
 		},
 		{
+			name:       "default maximum accepts every allowed key",
+			handler:    sorted,
+			target:     "/items?sort=name,id,created_at",
+			wantStatus: http.StatusOK,
+			wantSort: []Sort{
+				{Key: "name", Order: OrderAscending},
+				{Key: "id", Order: OrderAscending},
+				{Key: "created_at", Order: OrderAscending},
+			},
+		},
+		{
 			name:       "repeated query values are all parsed in order",
 			handler:    sorted,
 			target:     "/items?sort=id&sort=-name",
@@ -527,10 +655,17 @@ func TestSortParsing(t *testing.T) {
 		},
 		{
 			name:       "custom sort query key",
-			handler:    New(WithSortQueryKey("order"), WithAllowedSortKeys([]string{"name"})),
+			handler:    New(WithSort(true), WithSortQueryKey("order"), WithAllowedSortKeys([]string{"name"})),
 			target:     "/items?order=-name",
 			wantStatus: http.StatusOK,
 			wantSort:   []Sort{{Key: "name", Order: OrderDescending}},
+		},
+		{
+			name:       "configuring a key does not enable sorting",
+			handler:    New(WithSortQueryKey("order"), WithAllowedSortKeys([]string{"name"})),
+			target:     "/items?order=-name",
+			wantStatus: http.StatusOK,
+			wantSort:   nil,
 		},
 		{
 			name:       "sorting disabled ignores the query",
@@ -538,6 +673,37 @@ func TestSortParsing(t *testing.T) {
 			target:     "/items?sort=anything",
 			wantStatus: http.StatusOK,
 			wantSort:   nil,
+		},
+		{
+			name:       "duplicate keys count once toward the maximum",
+			handler:    sortedMaxOne,
+			target:     "/items?sort=name,-name",
+			wantStatus: http.StatusOK,
+			wantSort: []Sort{
+				{Key: "name", Order: OrderAscending},
+				{Key: "name", Order: OrderDescending},
+			},
+		},
+		{
+			name:       "too many unique keys is rejected",
+			handler:    sortedMaxOne,
+			target:     "/items?sort=name,id",
+			wantStatus: http.StatusBadRequest,
+			wantDetail: "sort accepts at most 1 unique keys",
+		},
+		{
+			name:       "zero maximum rejects every sort query",
+			handler:    sortedMaxZero,
+			target:     "/items?sort=name",
+			wantStatus: http.StatusBadRequest,
+			wantDetail: "sort accepts at most 0 unique keys",
+		},
+		{
+			name:       "zero maximum still allows the default sort",
+			handler:    sortedMaxZeroWithDefault,
+			target:     "/items",
+			wantStatus: http.StatusOK,
+			wantSort:   []Sort{{Key: "name", Order: OrderDescending}},
 		},
 		{
 			name:       "empty sort value is rejected",
@@ -606,6 +772,70 @@ func TestSortParsing(t *testing.T) {
 	}
 }
 
+func TestSearchParsing(t *testing.T) {
+	testCases := []struct {
+		name       string
+		handler    moon.Handler
+		target     string
+		wantSearch string
+	}{
+		{
+			name:       "search is parsed when enabled",
+			handler:    New(WithSearch(true)),
+			target:     "/items?search=alice",
+			wantSearch: "alice",
+		},
+		{
+			name:       "spaces are preserved",
+			handler:    New(WithSearch(true)),
+			target:     "/items?search=hello%20world",
+			wantSearch: "hello world",
+		},
+		{
+			name:       "missing search returns an empty value",
+			handler:    New(WithSearch(true)),
+			target:     "/items",
+			wantSearch: "",
+		},
+		{
+			name:       "empty search returns an empty value",
+			handler:    New(WithSearch(true)),
+			target:     "/items?search=",
+			wantSearch: "",
+		},
+		{
+			name:       "custom search query key",
+			handler:    New(WithSearch(true), WithSearchQueryKey("q")),
+			target:     "/items?q=alice",
+			wantSearch: "alice",
+		},
+		{
+			name:       "configuring a key does not enable search",
+			handler:    New(WithSearchQueryKey("q")),
+			target:     "/items?q=alice",
+			wantSearch: "",
+		},
+		{
+			name:       "search is disabled by default",
+			handler:    New(),
+			target:     "/items?search=alice",
+			wantSearch: "",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, info, nextRan := runHandler(t, tc.handler, tc.target, DefaultLocalKey)
+			defer resp.Body.Close()
+
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.True(t, nextRan)
+			require.NotNil(t, info)
+			require.Equal(t, tc.wantSearch, info.GetSearch())
+		})
+	}
+}
+
 func TestCursorParsing(t *testing.T) {
 	encoded, err := EncodeCursor(testCursor{ID: 42, Name: "alice"})
 	require.NoError(t, err)
@@ -622,7 +852,7 @@ func TestCursorParsing(t *testing.T) {
 	}{
 		{
 			name:       "valid cursor is stored raw and decodes into a struct",
-			handler:    New(),
+			handler:    New(WithCursor(true)),
 			target:     "/items?cursor=" + url.QueryEscape(cursor),
 			wantStatus: http.StatusOK,
 			wantCursor: cursor,
@@ -630,7 +860,7 @@ func TestCursorParsing(t *testing.T) {
 		},
 		{
 			name:       "custom cursor query key",
-			handler:    New(WithCursorQueryKey("token")),
+			handler:    New(WithCursor(true), WithCursorQueryKey("token")),
 			target:     "/items?token=" + url.QueryEscape(cursor),
 			wantStatus: http.StatusOK,
 			wantCursor: cursor,
@@ -638,7 +868,7 @@ func TestCursorParsing(t *testing.T) {
 		},
 		{
 			name:       "missing cursor returns an empty raw value",
-			handler:    New(),
+			handler:    New(WithCursor(true)),
 			target:     "/items",
 			wantStatus: http.StatusOK,
 			wantCursor: "",
@@ -646,14 +876,14 @@ func TestCursorParsing(t *testing.T) {
 		},
 		{
 			name:       "invalid base64 is rejected",
-			handler:    New(),
+			handler:    New(WithCursor(true)),
 			target:     "/items?cursor=not-base64!",
 			wantStatus: http.StatusBadRequest,
 			wantDetail: "cursor must be a valid base64-encoded JSON value",
 		},
 		{
 			name:       "invalid JSON is rejected",
-			handler:    New(),
+			handler:    New(WithCursor(true)),
 			target:     "/items?cursor=" + url.QueryEscape(base64.URLEncoding.EncodeToString([]byte("not json"))),
 			wantStatus: http.StatusBadRequest,
 			wantDetail: "cursor must be a valid base64-encoded JSON value",
@@ -694,7 +924,12 @@ func TestCursorParsingAcceptsAnyJsonValue(t *testing.T) {
 	encoded, err := EncodeCursor([]int{1, 2, 3})
 	require.NoError(t, err)
 
-	resp, info, nextRan := runHandler(t, New(), "/items?cursor="+url.QueryEscape(string(encoded)), DefaultLocalKey)
+	resp, info, nextRan := runHandler(
+		t,
+		New(WithCursor(true)),
+		"/items?cursor="+url.QueryEscape(string(encoded)),
+		DefaultLocalKey,
+	)
 	defer resp.Body.Close()
 
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -751,6 +986,7 @@ func TestDecodeCursor(t *testing.T) {
 
 func TestDefaultSortIsNotSharedAcrossRequests(t *testing.T) {
 	h := New(
+		WithSort(true),
 		WithAllowedSortKeys([]string{"name"}),
 		WithDefaultSort([]Sort{{Key: "name"}}),
 	)

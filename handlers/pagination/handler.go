@@ -1,8 +1,12 @@
-// Package pagination provides a handler that parses pagination, sorting and
-// cursor query parameters into a request-scoped [Info] stored in a context
-// local. Register the handler returned by [New] as a middleware:
+// Package pagination provides a handler that parses pagination, sorting, search
+// and cursor query parameters into a request-scoped [Info] stored in a context
+// local. Parsing is opt-in: enable the parameters the endpoint supports when
+// registering the handler:
 //
-//	app.UseAll(pagination.New())
+//	app.UseAll(pagination.New(
+//		pagination.WithOffset(true),
+//		pagination.WithLimit(true),
+//	))
 //
 // Read the parsed values downstream with [moon.Context.GetLocal]:
 //
@@ -20,26 +24,25 @@
 //
 // The handler fills every field of [Info] on every request. The application
 // decides which pagination policy to use: page/limit, offset/limit,
-// cursor/limit, or any combination. Parsing never queries anything.
+// cursor/limit, search, sorting, or any combination. Parsing never queries
+// anything.
 //
-// The default query keys are "page", "limit", "offset" and "cursor". Any query
-// key can be disabled by setting it to an empty string: the corresponding
-// default value is then used and the query parameter is ignored. Sorting is
-// disabled until [WithSortQueryKey] is configured. Invalid values are rejected
-// with [moon.ErrBadRequest] and a descriptive detail.
+// The default query keys are "page", "limit", "offset", "sort", "cursor" and
+// "search". Enable page, limit, offset, sort, cursor and search with
+// [WithPage], [WithLimit], [WithOffset], [WithSort], [WithCursor] and
+// [WithSearch]. Rename a key with the corresponding With*QueryKey option; empty
+// keys are rejected. Invalid values are rejected with [moon.ErrBadRequest] and a
+// descriptive detail.
 //
 // Cursors are opaque values produced by [EncodeCursor] and parsed with
 // [DecodeCursor]. [Info.GetCursor] returns the raw cursor query value.
 package pagination
 
-// TODO: might make query keys optin instead of optout
-// TODO: add search(filter) query
-// TODO: option for max number of unique sort key sent
-
 import (
 	"encoding/base64"
 	"encoding/json/v2"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -50,22 +53,27 @@ import (
 // New returns a handler built from sensible defaults, customized by the given
 // options, then register the returned handler in the chain:
 //
-//	app.UseAll(pagination.New())
 //	app.UseAll(pagination.New(
+//		pagination.WithOffset(true),
+//		pagination.WithLimit(true),
 //		pagination.WithDefaultLimit(20),
 //		pagination.WithMaxLimit(200),
 //	))
 //
+// Parsing is opt-in: page, limit, offset, sort, cursor and search are disabled
+// unless enabled with [WithPage], [WithLimit], [WithOffset], [WithSort],
+// [WithCursor] and [WithSearch]. Disabled parameters are ignored, so their
+// getters return the configured defaults.
+//
 // Defaults: page 1, limit 10 (between 1 and 100), offset 0, query keys "page",
-// "limit", "offset" and "cursor", sorting disabled, no default sort, limit
-// clamping disabled, and [DefaultLocalKey] as the context local key.
+// "limit", "offset", "sort", "cursor" and "search", no default sort, limit
+// clamping disabled, max unique sort keys equal to the number of allowed sort
+// keys, and [DefaultLocalKey] as the context local key.
 //
-// Passing an empty key to [WithPageQueryKey], [WithLimitQueryKey],
-// [WithOffsetQueryKey], [WithSortQueryKey] or [WithCursorQueryKey] disables that
-// query parameter; the configured default value is still used.
-//
-// It panics when the default limit is outside the min/max range, or when a
-// key in the default sort is not listed in [WithAllowedSortKeys].
+// It panics when a query key is empty, when the default limit is outside the
+// min/max range, when a key in the default sort is not listed in
+// [WithAllowedSortKeys], or when [WithMaxSortKeys] is greater than the number of
+// allowed sort keys.
 //
 // The handler parses the request query parameters and stores the resulting
 // [Info] in the configured context local, then runs the chain. Requests skipped
@@ -80,7 +88,10 @@ func New(opts ...Option) moon.Handler {
 		minLimit:       1,
 		offsetQueryKey: "offset",
 		defaultOffset:  0,
+		sortQueryKey:   "sort",
+		maxSortKeys:    -1,
 		cursorQueryKey: "cursor",
+		searchQueryKey: "search",
 		localKey:       DefaultLocalKey,
 	}
 	for _, opt := range opts {
@@ -90,6 +101,13 @@ func New(opts ...Option) moon.Handler {
 	moon.Assert(
 		options.minLimit <= options.defaultLimit && options.defaultLimit <= options.maxLimit,
 		"default limit must be between min limit and max limit",
+	)
+	if options.maxSortKeys == -1 {
+		options.maxSortKeys = len(options.allowedSortKeys)
+	}
+	moon.Assert(
+		options.maxSortKeys <= len(options.allowedSortKeys),
+		"max sort keys cannot exceed the number of allowed sort keys",
 	)
 	for _, s := range options.defaultSort {
 		moon.Assert(
@@ -118,19 +136,27 @@ func New(opts ...Option) moon.Handler {
 // are private; pass [Option]s to [New] to configure it.
 type options struct {
 	skip            func(*moon.Context) bool
+	page            bool
 	pageQueryKey    string
 	defaultPage     int
+	limit           bool
 	limitQueryKey   string
 	defaultLimit    int
 	maxLimit        int
 	minLimit        int
 	clampLimit      bool
+	offset          bool
 	offsetQueryKey  string
 	defaultOffset   int
+	sort            bool
 	sortQueryKey    string
 	defaultSort     []Sort
 	allowedSortKeys []string
+	maxSortKeys     int
+	cursor          bool
 	cursorQueryKey  string
+	search          bool
+	searchQueryKey  string
 	localKey        string
 }
 
@@ -156,8 +182,9 @@ const DefaultLocalKey = "moon.handlers.pagination.local_key"
 // Option configures the handler returned by [New]. Pass them to [New]:
 //
 //	app.UseAll(pagination.New(
+//		pagination.WithLimit(true),
 //		pagination.WithDefaultLimit(20),
-//		pagination.WithSortQueryKey("sort"),
+//		pagination.WithSort(true),
 //		pagination.WithAllowedSortKeys([]string{"created_at", "name"}),
 //	))
 type Option func(*options)
@@ -173,13 +200,25 @@ func WithSkip(f func(*moon.Context) bool) Option {
 	}
 }
 
-// WithPageQueryKey sets the query key carrying the page number. Surrounding
-// whitespace is trimmed. An empty key disables page parsing, so [Info.GetPage]
+// WithPage enables parsing of the page query parameter. Use
+// [WithPageQueryKey] to rename the query key. When disabled, [Info.GetPage]
 // always returns the default page. Pass it to [New].
+//
+// Default: false (disabled)
+func WithPage(b bool) Option {
+	return func(o *options) {
+		o.page = b
+	}
+}
+
+// WithPageQueryKey sets the query key carrying the page number. Surrounding
+// whitespace is trimmed. It panics on an empty key; use [WithPage] to enable or
+// disable page parsing. Pass it to [New].
 //
 // Default: "page"
 func WithPageQueryKey(s string) Option {
 	s = strings.TrimSpace(s)
+	moon.Assert(s != "", "page query key cannot be empty")
 	return func(o *options) {
 		o.pageQueryKey = s
 	}
@@ -196,13 +235,25 @@ func WithDefaultPage(i int) Option {
 	}
 }
 
-// WithLimitQueryKey sets the query key carrying the limit. Surrounding
-// whitespace is trimmed. An empty key disables limit parsing, so [Info.GetLimit]
+// WithLimit enables parsing of the limit query parameter. Use
+// [WithLimitQueryKey] to rename the query key. When disabled, [Info.GetLimit]
 // always returns the default limit. Pass it to [New].
+//
+// Default: false (disabled)
+func WithLimit(b bool) Option {
+	return func(o *options) {
+		o.limit = b
+	}
+}
+
+// WithLimitQueryKey sets the query key carrying the limit. Surrounding
+// whitespace is trimmed. It panics on an empty key; use [WithLimit] to enable or
+// disable limit parsing. Pass it to [New].
 //
 // Default: "limit"
 func WithLimitQueryKey(s string) Option {
 	s = strings.TrimSpace(s)
+	moon.Assert(s != "", "limit query key cannot be empty")
 	return func(o *options) {
 		o.limitQueryKey = s
 	}
@@ -258,13 +309,25 @@ func WithClampLimit(b bool) Option {
 	}
 }
 
-// WithOffsetQueryKey sets the query key carrying the offset. Surrounding
-// whitespace is trimmed. An empty key disables offset parsing, so
+// WithOffset enables parsing of the offset query parameter. Use
+// [WithOffsetQueryKey] to rename the query key. When disabled,
 // [Info.GetOffset] always returns the default offset. Pass it to [New].
+//
+// Default: false (disabled)
+func WithOffset(b bool) Option {
+	return func(o *options) {
+		o.offset = b
+	}
+}
+
+// WithOffsetQueryKey sets the query key carrying the offset. Surrounding
+// whitespace is trimmed. It panics on an empty key; use [WithOffset] to enable
+// or disable offset parsing. Pass it to [New].
 //
 // Default: "offset"
 func WithOffsetQueryKey(s string) Option {
 	s = strings.TrimSpace(s)
+	moon.Assert(s != "", "offset query key cannot be empty")
 	return func(o *options) {
 		o.offsetQueryKey = s
 	}
@@ -281,13 +344,26 @@ func WithDefaultOffset(i int) Option {
 	}
 }
 
-// WithSortQueryKey enables sorting and sets the query key carrying sort
-// criteria. Surrounding whitespace is trimmed. An empty key disables sorting,
-// which is the default. Pass it to [New].
+// WithSort enables parsing of the sort query parameter. Use [WithSortQueryKey]
+// to rename the query key and [WithAllowedSortKeys] to list the accepted keys.
+// When disabled, [Info.GetSort] always returns the default sort. Pass it to
+// [New].
 //
-// Default: "" (sorting disabled)
+// Default: false (disabled)
+func WithSort(b bool) Option {
+	return func(o *options) {
+		o.sort = b
+	}
+}
+
+// WithSortQueryKey sets the query key carrying sort criteria. Surrounding
+// whitespace is trimmed. It panics on an empty key; use [WithSort] to enable or
+// disable sorting. Pass it to [New].
+//
+// Default: "sort"
 func WithSortQueryKey(s string) Option {
 	s = strings.TrimSpace(s)
+	moon.Assert(s != "", "sort query key cannot be empty")
 	return func(o *options) {
 		o.sortQueryKey = s
 	}
@@ -348,15 +424,65 @@ func WithAllowedSortKeys(keys []string) Option {
 	}
 }
 
-// WithCursorQueryKey sets the query key carrying the cursor. Surrounding
-// whitespace is trimmed. An empty key disables cursor parsing, so
+// WithMaxSortKeys sets the largest number of distinct keys accepted in one sort
+// query. Repeating the same key, even with a different order, counts once. A
+// value of zero rejects every sort query while still allowing a default sort. It
+// panics on a negative value. [New] panics when the maximum is greater than the
+// number of keys passed to [WithAllowedSortKeys]. Pass it to [New].
+//
+// Default: the number of keys passed to [WithAllowedSortKeys]
+func WithMaxSortKeys(i int) Option {
+	moon.Assert(i >= 0, "max sort keys cannot be negative")
+	return func(o *options) {
+		o.maxSortKeys = i
+	}
+}
+
+// WithCursor enables parsing of the cursor query parameter. Use
+// [WithCursorQueryKey] to rename the query key. When disabled,
 // [Info.GetCursor] always returns "". Pass it to [New].
+//
+// Default: false (disabled)
+func WithCursor(b bool) Option {
+	return func(o *options) {
+		o.cursor = b
+	}
+}
+
+// WithCursorQueryKey sets the query key carrying the cursor. Surrounding
+// whitespace is trimmed. It panics on an empty key; use [WithCursor] to enable
+// or disable cursor parsing. Pass it to [New].
 //
 // Default: "cursor"
 func WithCursorQueryKey(s string) Option {
 	s = strings.TrimSpace(s)
+	moon.Assert(s != "", "cursor query key cannot be empty")
 	return func(o *options) {
 		o.cursorQueryKey = s
+	}
+}
+
+// WithSearch enables parsing of the search query parameter. Use
+// [WithSearchQueryKey] to rename the query key. When disabled,
+// [Info.GetSearch] always returns "". Pass it to [New].
+//
+// Default: false (disabled)
+func WithSearch(b bool) Option {
+	return func(o *options) {
+		o.search = b
+	}
+}
+
+// WithSearchQueryKey sets the query key carrying the search value. Surrounding
+// whitespace is trimmed. It panics on an empty key; use [WithSearch] to enable
+// or disable search parsing. Pass it to [New].
+//
+// Default: "search"
+func WithSearchQueryKey(s string) Option {
+	s = strings.TrimSpace(s)
+	moon.Assert(s != "", "search query key cannot be empty")
+	return func(o *options) {
+		o.searchQueryKey = s
 	}
 }
 
@@ -374,7 +500,7 @@ func WithLocalKey(s string) Option {
 }
 
 // getInfo parses the request query parameters into an [Info] seeded with the
-// configured defaults. All pagination styles are parsed independently: page,
+// configured defaults. Enabled pagination styles are parsed independently: page,
 // offset and cursor may be present together, and the application chooses which
 // values to use.
 func getInfo(ctx *moon.Context, options options) (*Info, error) {
@@ -385,7 +511,10 @@ func getInfo(ctx *moon.Context, options options) (*Info, error) {
 		sort:   slices.Clone(options.defaultSort),
 	}
 
-	if options.cursorQueryKey != "" {
+	if options.search {
+		info.search = ctx.GetQuery(options.searchQueryKey)
+	}
+	if options.cursor {
 		if cursorQuery := ctx.GetQuery(options.cursorQueryKey); cursorQuery != "" {
 			var value any
 			if err := DecodeCursor([]byte(cursorQuery), &value); err != nil {
@@ -394,7 +523,7 @@ func getInfo(ctx *moon.Context, options options) (*Info, error) {
 			info.cursor = cursorQuery
 		}
 	}
-	if options.pageQueryKey != "" {
+	if options.page {
 		if pageQuery := ctx.GetQuery(options.pageQueryKey); pageQuery != "" {
 			if i, err := strconv.Atoi(pageQuery); err != nil || i < 1 {
 				return nil, moon.ErrBadRequest.WithDetails("page must be a valid positive integer")
@@ -403,7 +532,7 @@ func getInfo(ctx *moon.Context, options options) (*Info, error) {
 			}
 		}
 	}
-	if options.limitQueryKey != "" {
+	if options.limit {
 		if limitQuery := ctx.GetQuery(options.limitQueryKey); limitQuery != "" {
 			i, err := strconv.Atoi(limitQuery)
 			if err != nil {
@@ -422,7 +551,7 @@ func getInfo(ctx *moon.Context, options options) (*Info, error) {
 			}
 		}
 	}
-	if options.offsetQueryKey != "" {
+	if options.offset {
 		if offsetQuery := ctx.GetQuery(options.offsetQueryKey); offsetQuery != "" {
 			if i, err := strconv.Atoi(offsetQuery); err != nil || i < 0 {
 				return nil, moon.ErrBadRequest.WithDetails("offset must be a valid non-negative integer")
@@ -431,9 +560,10 @@ func getInfo(ctx *moon.Context, options options) (*Info, error) {
 			}
 		}
 	}
-	if options.sortQueryKey != "" {
+	if options.sort {
 		if sortQueries := ctx.GetUrl().Query()[options.sortQueryKey]; len(sortQueries) > 0 {
 			info.sort = nil // reset it as query must have at least one valid key.
+			seen := make(map[string]struct{})
 			for _, query := range sortQueries {
 				for rawKey := range strings.SplitSeq(query, ",") {
 					rawKey = strings.TrimSpace(rawKey)
@@ -454,6 +584,14 @@ func getInfo(ctx *moon.Context, options options) (*Info, error) {
 					if !slices.Contains(options.allowedSortKeys, key) {
 						return nil, moon.ErrBadRequest.WithDetails(fmt.Sprintf("sort key %q is not allowed", key))
 					}
+					if _, ok := seen[key]; !ok {
+						if len(seen) >= options.maxSortKeys {
+							return nil, moon.ErrBadRequest.WithDetails(
+								fmt.Sprintf("sort accepts at most %d unique keys", options.maxSortKeys),
+							)
+						}
+						seen[key] = struct{}{}
+					}
 					info.sort = append(info.sort, Sort{Key: key, Order: order})
 				}
 			}
@@ -463,45 +601,70 @@ func getInfo(ctx *moon.Context, options options) (*Info, error) {
 	return info, nil
 }
 
-// Info holds the pagination, sorting and cursor values parsed for one request.
-// Use the getters below; every field is filled on every request, and the
-// application decides which pagination policy to apply.
+// Info holds the pagination, sorting, search and cursor values parsed for one
+// request. Use the getters below; every field is filled on every request, and
+// the application decides which pagination policy to apply.
 type Info struct {
 	page   int
 	limit  int
 	offset int
 	sort   []Sort
 	cursor string
+	search string
 }
 
-// GetPage returns the requested page, or the configured default page when the
-// page query parameter is absent.
+// GetPage returns the requested page, or the configured default page when page
+// parsing is disabled or the page query parameter is absent.
 func (me *Info) GetPage() int {
 	return me.page
 }
 
 // GetLimit returns the requested limit, or the configured default limit when
-// the limit query parameter is absent.
+// limit parsing is disabled or the limit query parameter is absent.
 func (me *Info) GetLimit() int {
 	return me.limit
 }
 
-// GetOffset returns the requested offset, or the configured default offset
-// when the offset query parameter is absent.
+// GetOffset returns the requested offset, or the configured default offset when
+// offset parsing is disabled or the offset query parameter is absent. For
+// page-based pagination, use [Info.ComputeOffset] instead.
 func (me *Info) GetOffset() int {
 	return me.offset
 }
 
+// ComputeOffset returns the offset for page-based pagination, calculated as
+// (page-1)*limit. Use it instead of writing the formula yourself; it ignores the
+// offset query parameter. The result saturates at [math.MaxInt] if the
+// multiplication would overflow. It panics when page or limit is not positive.
+func (me *Info) ComputeOffset() int {
+	moon.Assert(me.page > 0, "page must be positive")
+	moon.Assert(me.limit > 0, "limit must be positive")
+
+	page := me.page - 1
+	if page > math.MaxInt/me.limit {
+		return math.MaxInt
+	}
+	return page * me.limit
+}
+
 // GetSort returns the requested sort criteria, or a copy of the configured
-// default sort when the sort query parameter is absent.
+// default sort when sort parsing is disabled or the sort query parameter is
+// absent.
 func (me *Info) GetSort() []Sort {
 	return me.sort
 }
 
-// GetCursor returns the cursor query value exactly as sent by the client, or
-// "" when no cursor was given. Decode it with [DecodeCursor].
+// GetCursor returns the cursor query value exactly as sent by the client, or ""
+// when cursor parsing is disabled or no cursor was given. Decode it with
+// [DecodeCursor].
 func (me *Info) GetCursor() string {
 	return me.cursor
+}
+
+// GetSearch returns the search query value exactly as sent by the client, or ""
+// when search parsing is disabled or no search was given.
+func (me *Info) GetSearch() string {
+	return me.search
 }
 
 // EncodeCursor encodes v as an opaque cursor: JSON followed by URL-safe base64.
