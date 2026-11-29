@@ -70,7 +70,7 @@ func New(opts ...Option) moon.Handler {
 	}
 }
 
-func setResponseHeaders(ctx *moon.Context, result *Result) {
+func setResponseHeaders(ctx *moon.Context, result Result) {
 	ctx.SetHeader("X-RateLimit-Limit", strconv.Itoa(result.Limit))
 	ctx.SetHeader("X-RateLimit-Remaining", strconv.Itoa(result.Remaining))
 	ctx.SetHeader("X-RateLimit-Reset", strconv.FormatInt(result.Reset, 10))

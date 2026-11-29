@@ -23,7 +23,7 @@ type Result struct {
 }
 
 type Algorithm interface {
-	Check(ctx context.Context, key string, limit int, window int, storage Storage) (*Result, error)
+	Check(ctx context.Context, key string, limit int, window int, storage Storage) (Result, error)
 }
 
 func NewFixedWindowAlgorithm() Algorithm {
@@ -33,7 +33,7 @@ func NewFixedWindowAlgorithm() Algorithm {
 type fixedWindowAlgorithm struct{}
 
 // Check implements [Algorithm].
-func (me *fixedWindowAlgorithm) Check(ctx context.Context, key string, limit int, window int, storage Storage) (*Result, error) {
+func (me *fixedWindowAlgorithm) Check(ctx context.Context, key string, limit int, window int, storage Storage) (Result, error) {
 	now := time.Now()
 	unix := now.Unix()
 	windowId := unix / int64(window)
@@ -41,15 +41,15 @@ func (me *fixedWindowAlgorithm) Check(ctx context.Context, key string, limit int
 	reset := now.UnixNano() + int64(retryAfter)*int64(time.Second)
 	ttl := time.Duration(retryAfter) * time.Second
 
-	limiterKey := toLimiterKey(fmt.Sprintf("%s:%d", key, windowId))
+	limiterKey := fixedWindowKey(key, windowId)
 
 	count, err := storage.Increment(ctx, limiterKey, ttl)
 	if err != nil {
-		return nil, fmt.Errorf("failed to increment count: %w", err)
+		return Result{}, fmt.Errorf("failed to increment count: %w", err)
 	}
 
 	if count > limit {
-		return &Result{
+		return Result{
 			Allowed:    false,
 			Limit:      limit,
 			Remaining:  0,
@@ -58,7 +58,7 @@ func (me *fixedWindowAlgorithm) Check(ctx context.Context, key string, limit int
 		}, nil
 	}
 
-	return &Result{
+	return Result{
 		Allowed:   true,
 		Limit:     limit,
 		Remaining: limit - count,
@@ -66,6 +66,6 @@ func (me *fixedWindowAlgorithm) Check(ctx context.Context, key string, limit int
 	}, nil
 }
 
-func toLimiterKey(key string) string {
-	return "limiter:" + key
+func fixedWindowKey(key string, windowId int64) string {
+	return fmt.Sprintf("limiter:fixed_window:%s:%d", key, windowId)
 }

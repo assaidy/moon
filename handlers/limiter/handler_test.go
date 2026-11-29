@@ -24,7 +24,7 @@ type stubAlgorithm struct {
 	storage Storage
 }
 
-func (me *stubAlgorithm) Check(_ context.Context, key string, limit, window int, storage Storage) (*Result, error) {
+func (me *stubAlgorithm) Check(_ context.Context, key string, limit, window int, storage Storage) (Result, error) {
 	me.calls++
 	me.keys = append(me.keys, key)
 	me.limits = append(me.limits, limit)
@@ -32,17 +32,17 @@ func (me *stubAlgorithm) Check(_ context.Context, key string, limit, window int,
 	me.storage = storage
 
 	if me.err != nil {
-		return nil, me.err
+		return Result{}, me.err
 	}
 	if me.result != nil {
-		return me.result, nil
+		return *me.result, nil
 	}
 
-	return &Result{
+	return Result{
 		Allowed:   true,
 		Limit:     limit,
 		Remaining: limit - 1,
-		Reset:     time.Now().Unix() + int64(window),
+		Reset:     time.Now().UnixNano() + int64(window)*int64(time.Second),
 	}, nil
 }
 

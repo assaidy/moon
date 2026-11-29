@@ -3,7 +3,6 @@ package limiter
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -67,7 +66,6 @@ func TestFixedWindowAlgorithmAllowsUpToLimit(t *testing.T) {
 	for wantRemaining := limit - 1; wantRemaining >= 0; wantRemaining-- {
 		result, err := algorithm.Check(ctx, "client", limit, window, storage)
 		require.NoError(t, err)
-		require.NotNil(t, result)
 		require.True(t, result.Allowed)
 		require.Equal(t, limit, result.Limit)
 		require.Equal(t, wantRemaining, result.Remaining)
@@ -94,7 +92,6 @@ func TestFixedWindowAlgorithmDeniesAfterLimit(t *testing.T) {
 
 	result, err := algorithm.Check(ctx, "client", limit, window, storage)
 	require.NoError(t, err)
-	require.NotNil(t, result)
 	require.False(t, result.Allowed)
 	require.Equal(t, limit, result.Limit)
 	require.Zero(t, result.Remaining)
@@ -110,7 +107,6 @@ func TestFixedWindowAlgorithmZeroLimitDeniesFirstRequest(t *testing.T) {
 
 	result, err := algorithm.Check(ctx, "client", 0, 60, storage)
 	require.NoError(t, err)
-	require.NotNil(t, result)
 	require.False(t, result.Allowed)
 	require.Zero(t, result.Remaining)
 }
@@ -122,11 +118,16 @@ func TestFixedWindowAlgorithmStorageKeyAndTTL(t *testing.T) {
 	storage := &stubStorage{}
 	algorithm := NewFixedWindowAlgorithm()
 
+	windowIdBefore := time.Now().Unix() / int64(window)
 	result, err := algorithm.Check(ctx, "client", 1, window, storage)
+	windowIdAfter := time.Now().Unix() / int64(window)
 	require.NoError(t, err)
 	require.True(t, result.Allowed)
 	require.Len(t, storage.keys, 1)
-	require.True(t, strings.HasPrefix(storage.keys[0], "limiter:client:"))
+	require.Contains(t, []string{
+		fixedWindowKey("client", windowIdBefore),
+		fixedWindowKey("client", windowIdAfter),
+	}, storage.keys[0])
 	require.Greater(t, storage.ttls[0], time.Duration(0))
 	require.LessOrEqual(t, storage.ttls[0], window*time.Second)
 }
@@ -137,11 +138,11 @@ func TestFixedWindowAlgorithmStorageError(t *testing.T) {
 	algorithm := NewFixedWindowAlgorithm()
 
 	result, err := algorithm.Check(context.Background(), "client", 1, 60, storage)
-	require.Nil(t, result)
+	require.Zero(t, result)
 	require.ErrorIs(t, err, storageErr)
 	require.ErrorContains(t, err, "failed to increment count")
 }
 
-func TestToLimiterKey(t *testing.T) {
-	require.Equal(t, "limiter:client:42", toLimiterKey("client:42"))
+func TestFixedWindowKey(t *testing.T) {
+	require.Equal(t, "limiter:fixed_window:client:42", fixedWindowKey("client", 42))
 }
