@@ -3,6 +3,7 @@ package limiter
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 )
 
@@ -41,9 +42,7 @@ func (me *fixedWindowAlgorithm) Check(ctx context.Context, key string, limit int
 	reset := now.UnixNano() + int64(retryAfter)*int64(time.Second)
 	ttl := time.Duration(retryAfter) * time.Second
 
-	limiterKey := fixedWindowKey(key, windowId)
-
-	count, err := storage.Increment(ctx, limiterKey, ttl)
+	count, err := storage.Increment(ctx, fixedWindowKey(key, windowId), ttl)
 	if err != nil {
 		return Result{}, fmt.Errorf("failed to increment count: %w", err)
 	}
@@ -68,4 +67,78 @@ func (me *fixedWindowAlgorithm) Check(ctx context.Context, key string, limit int
 
 func fixedWindowKey(key string, windowId int64) string {
 	return fmt.Sprintf("limiter:fixed_window:%s:%d", key, windowId)
+}
+
+func NewSlidingCounterAlgorithm() Algorithm {
+	return &slidingCounterAlgorithm{}
+}
+
+type slidingCounterAlgorithm struct{}
+
+// Check implements [Algorithm].
+func (me *slidingCounterAlgorithm) Check(ctx context.Context, key string, limit int, window int, storage Storage) (Result, error) {
+	now := time.Now()
+	nowUnix := now.Unix()
+	currentWindowId := nowUnix / int64(window)
+	elapsedInCurrentWindow := int(nowUnix % int64(window))
+	retryAfter := window - elapsedInCurrentWindow // seconds until next fixed window
+	reset := (currentWindowId + 1) * int64(window) * int64(time.Second)
+	ttl := time.Duration(2*window-elapsedInCurrentWindow) * time.Second
+
+	currentWindowCount, err := storage.Increment(ctx, slidingCounterKey(key, currentWindowId), ttl)
+	if err != nil {
+		return Result{}, fmt.Errorf("failed to increment count: %w", err)
+	}
+
+	if currentWindowCount > limit {
+		return Result{
+			Allowed:    false,
+			Limit:      limit,
+			Remaining:  0,
+			Reset:      reset,
+			RetryAfter: retryAfter,
+		}, nil
+	}
+
+	value, err := storage.Get(ctx, slidingCounterKey(key, currentWindowId-1))
+	if err != nil {
+		return Result{}, fmt.Errorf("failed to get previous window count: %w", err)
+	}
+	if value == nil {
+		// allowed; previous window is empty
+		return Result{
+			Allowed:   true,
+			Limit:     limit,
+			Remaining: limit - currentWindowCount,
+			Reset:     reset,
+		}, nil
+	}
+
+	previousWindowCount, err := strconv.Atoi(string(value))
+	if err != nil {
+		return Result{}, fmt.Errorf("failed to parse int value: %w", err)
+	}
+
+	weightedCount := previousWindowCount*(window-elapsedInCurrentWindow)/window + currentWindowCount
+
+	if weightedCount > limit {
+		return Result{
+			Allowed:    false,
+			Limit:      limit,
+			Remaining:  0,
+			Reset:      reset,
+			RetryAfter: retryAfter,
+		}, nil
+	}
+
+	return Result{
+		Allowed:   true,
+		Limit:     limit,
+		Remaining: limit - weightedCount,
+		Reset:     reset,
+	}, nil
+}
+
+func slidingCounterKey(key string, windowId int64) string {
+	return fmt.Sprintf("limiter:sliding_counter:%s:%d", key, windowId)
 }
