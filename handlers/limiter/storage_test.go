@@ -9,14 +9,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newTestStorage(t *testing.T) Storage {
+func newTestStorage(t *testing.T) *InMemoryStorage {
 	t.Helper()
-
-	storage := NewInMemoryStorage()
-	t.Cleanup(func() {
-		require.NoError(t, storage.Close())
-	})
-	return storage
+	return NewInMemoryStorage()
 }
 
 func TestInMemoryStorageSetAndGet(t *testing.T) {
@@ -157,7 +152,92 @@ func TestInMemoryStorageConcurrentIncrement(t *testing.T) {
 	require.Equal(t, "100", string(value))
 }
 
-func TestInMemoryStorageClose(t *testing.T) {
+func inMemoryItemExists(storage *InMemoryStorage, key string) bool {
+	storage.mu.RLock()
+	defer storage.mu.RUnlock()
+
+	_, ok := storage.items[key]
+	return ok
+}
+
+func TestInMemoryStorageCleanupRemovesExpiredItems(t *testing.T) {
+	ctx := context.Background()
 	storage := NewInMemoryStorage()
-	require.NoError(t, storage.Close())
+	t.Cleanup(storage.StopCleanup)
+	storage.StartCleanup(5 * time.Millisecond)
+
+	require.NoError(t, storage.Set(ctx, "expired1", []byte("value"), 20*time.Millisecond))
+	require.NoError(t, storage.Set(ctx, "expired2", []byte("value"), 20*time.Millisecond))
+	require.NoError(t, storage.Set(ctx, "fresh", []byte("value"), time.Minute))
+
+	require.Eventually(t, func() bool {
+		return !inMemoryItemExists(storage, "expired1") && !inMemoryItemExists(storage, "expired2")
+	}, time.Second, 5*time.Millisecond)
+
+	require.True(t, inMemoryItemExists(storage, "fresh"))
+}
+
+func TestInMemoryStorageCleanupStopsRemovingItems(t *testing.T) {
+	ctx := context.Background()
+	storage := NewInMemoryStorage()
+	t.Cleanup(storage.StopCleanup)
+
+	storage.StartCleanup(5 * time.Millisecond)
+	storage.StopCleanup()
+
+	require.NoError(t, storage.Set(ctx, "key", []byte("value"), 10*time.Millisecond))
+	time.Sleep(30 * time.Millisecond)
+
+	require.True(t, inMemoryItemExists(storage, "key"))
+}
+
+func TestInMemoryStorageCleanupCanRestart(t *testing.T) {
+	ctx := context.Background()
+	storage := NewInMemoryStorage()
+	t.Cleanup(storage.StopCleanup)
+
+	storage.StopCleanup()
+	storage.StartCleanup(5 * time.Millisecond)
+	storage.StartCleanup(5 * time.Millisecond)
+	storage.StopCleanup()
+	storage.StopCleanup()
+
+	storage.StartCleanup(5 * time.Millisecond)
+	require.NoError(t, storage.Set(ctx, "key", []byte("value"), 20*time.Millisecond))
+
+	require.Eventually(t, func() bool {
+		return !inMemoryItemExists(storage, "key")
+	}, time.Second, 5*time.Millisecond)
+
+	storage.StopCleanup()
+}
+
+func TestInMemoryStorageStopCleanupWithoutStartDoesNotBlock(t *testing.T) {
+	storage := NewInMemoryStorage()
+
+	done := make(chan struct{})
+	go func() {
+		storage.StopCleanup()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("StopCleanup blocked when cleanup was not started")
+	}
+}
+
+func TestInMemoryStorageStartCleanupValidation(t *testing.T) {
+	storage := NewInMemoryStorage()
+	t.Cleanup(storage.StopCleanup)
+
+	require.Panics(t, func() { storage.StartCleanup(0) })
+	require.Panics(t, func() { storage.StartCleanup(-time.Second) })
+	require.Panics(t, func() { storage.StartCleanup(time.Second, time.Second) })
+
+	require.NotPanics(t, func() {
+		storage.StartCleanup()
+		storage.StopCleanup()
+	})
 }

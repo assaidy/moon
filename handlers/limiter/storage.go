@@ -7,20 +7,27 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/assaidy/moon"
 )
 
 type Storage interface {
 	Set(ctx context.Context, key string, value []byte, ttl time.Duration) error
 	Get(ctx context.Context, key string) ([]byte, error)
 	Increment(ctx context.Context, key string, ttl time.Duration) (int, error)
-	Close() error
 }
 
-type inMemoryStorage struct {
+var _ Storage = (*InMemoryStorage)(nil)
+
+// InMemoryStorage is an in-memory [Storage] whose expired-item cleanup can be
+// started and stopped explicitly.
+type InMemoryStorage struct {
 	items map[string]inMemoryStorageItem
 	mu    sync.RWMutex
-	stop  chan struct{}
-	done  chan struct{}
+
+	cleanupMu       sync.Mutex
+	cleanupStop     chan struct{}
+	cleanupStopDone chan struct{}
 }
 
 type inMemoryStorageItem struct {
@@ -32,18 +39,14 @@ func (me inMemoryStorageItem) expired() bool {
 	return !me.expiresAt.IsZero() && !time.Now().Before(me.expiresAt)
 }
 
-func NewInMemoryStorage() Storage {
-	storage := &inMemoryStorage{
+func NewInMemoryStorage() *InMemoryStorage {
+	return &InMemoryStorage{
 		items: make(map[string]inMemoryStorageItem),
-		stop:  make(chan struct{}),
-		done:  make(chan struct{}),
 	}
-	go storage.startCleanupWorker()
-	return storage
 }
 
 // Get implements [Storage].
-func (me *inMemoryStorage) Get(ctx context.Context, key string) ([]byte, error) {
+func (me *InMemoryStorage) Get(ctx context.Context, key string) ([]byte, error) {
 	me.mu.RLock()
 	item, ok := me.items[key]
 	me.mu.RUnlock()
@@ -55,7 +58,7 @@ func (me *inMemoryStorage) Get(ctx context.Context, key string) ([]byte, error) 
 }
 
 // Set implements [Storage].
-func (me *inMemoryStorage) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+func (me *InMemoryStorage) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
 	if key == "" || len(value) == 0 {
 		return nil
 	}
@@ -71,7 +74,7 @@ func (me *inMemoryStorage) Set(ctx context.Context, key string, value []byte, tt
 }
 
 // Increment implements [Storage].
-func (me *inMemoryStorage) Increment(ctx context.Context, key string, ttl time.Duration) (int, error) {
+func (me *InMemoryStorage) Increment(ctx context.Context, key string, ttl time.Duration) (int, error) {
 	if key == "" {
 		return 0, nil
 	}
@@ -97,31 +100,62 @@ func (me *inMemoryStorage) Increment(ctx context.Context, key string, ttl time.D
 	return intValue + 1, nil
 }
 
-// Close implements [Storage].
-func (me *inMemoryStorage) Close() error {
-	close(me.stop)
-	<-me.done
-	return nil
+func (me *InMemoryStorage) StartCleanup(d ...time.Duration) {
+	tick := time.Minute
+	if n := len(d); n > 0 {
+		moon.Assert(n == 1, "cleanup accepts at most one interval")
+		moon.Assert(d[0] > 0, "cleanup interval must be > 0")
+		tick = d[0]
+	}
+
+	me.cleanupMu.Lock()
+	defer me.cleanupMu.Unlock()
+
+	if me.cleanupStop != nil {
+		return
+	}
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	me.cleanupStop = stop
+	me.cleanupStopDone = done
+
+	go func() {
+		defer close(done)
+
+		ticker := time.NewTicker(tick)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				me.mu.Lock()
+				for key, item := range me.items {
+					if item.expired() {
+						delete(me.items, key)
+					}
+				}
+				me.mu.Unlock()
+			}
+		}
+	}()
 }
 
-func (me *inMemoryStorage) startCleanupWorker() {
-	defer close(me.done)
+func (me *InMemoryStorage) StopCleanup() {
+	me.cleanupMu.Lock()
+	defer me.cleanupMu.Unlock()
 
-	ticker := time.NewTicker(1 * time.Minute)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-me.stop:
-			return
-		case <-ticker.C:
-			me.mu.Lock()
-			for key, item := range me.items {
-				if item.expired() {
-					delete(me.items, key)
-				}
-			}
-			me.mu.Unlock()
-		}
+	if me.cleanupStop == nil {
+		return
 	}
+
+	stop := me.cleanupStop
+	done := me.cleanupStopDone
+	me.cleanupStop = nil
+	me.cleanupStopDone = nil
+
+	close(stop)
+	<-done
 }
