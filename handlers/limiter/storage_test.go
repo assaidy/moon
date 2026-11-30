@@ -2,6 +2,7 @@ package limiter
 
 import (
 	"context"
+	"encoding/json/v2"
 	"sync"
 	"testing"
 	"time"
@@ -56,6 +57,43 @@ func TestInMemoryStorageExpiresItems(t *testing.T) {
 		value, err := storage.Get(ctx, "key")
 		return err == nil && value == nil
 	}, time.Second, 5*time.Millisecond)
+}
+
+func TestInMemoryStorageZeroTTLExpiresImmediately(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestStorage(t)
+
+	require.NoError(t, storage.Set(ctx, "key", []byte("value"), 0))
+
+	value, err := storage.Get(ctx, "key")
+	require.NoError(t, err)
+	require.Nil(t, value)
+
+	got, err := storage.Increment(ctx, "counter", 0)
+	require.NoError(t, err)
+	require.Equal(t, 1, got)
+
+	// The entry expired immediately, so the next increment starts over.
+	got, err = storage.Increment(ctx, "counter", 0)
+	require.NoError(t, err)
+	require.Equal(t, 1, got)
+}
+
+func TestInMemoryStorageNegativeTTLNeverExpires(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestStorage(t)
+
+	require.NoError(t, storage.Set(ctx, "key", []byte("value"), -time.Second))
+
+	value, err := storage.Get(ctx, "key")
+	require.NoError(t, err)
+	require.Equal(t, []byte("value"), value)
+
+	for want := 1; want <= 2; want++ {
+		got, err := storage.Increment(ctx, "counter", -time.Second)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
 }
 
 func TestInMemoryStorageIncrement(t *testing.T) {
@@ -121,6 +159,63 @@ func TestInMemoryStorageIncrementEmptyKey(t *testing.T) {
 	got, err := storage.Increment(ctx, "", time.Minute)
 	require.NoError(t, err)
 	require.Zero(t, got)
+}
+
+func TestInMemoryStorageCountAndLogTimestamp(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestStorage(t)
+
+	const max = 3
+	for want := 1; want <= max; want++ {
+		count, logged, err := storage.CountAndLogTimestamp(ctx, "key", max, time.Minute)
+		require.NoError(t, err)
+		require.True(t, logged)
+		require.Equal(t, want, count)
+	}
+
+	count, logged, err := storage.CountAndLogTimestamp(ctx, "key", max, time.Minute)
+	require.NoError(t, err)
+	require.False(t, logged)
+	require.Equal(t, max, count)
+
+	// Denied requests must not be logged.
+	value, err := storage.Get(ctx, "key")
+	require.NoError(t, err)
+	var timestamps []time.Time
+	require.NoError(t, json.Unmarshal(value, &timestamps))
+	require.Len(t, timestamps, max)
+}
+
+func TestInMemoryStorageCountAndLogTimestampDropsExpired(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestStorage(t)
+
+	value, err := json.Marshal([]time.Time{time.Now().Add(-2 * time.Minute)})
+	require.NoError(t, err)
+	storage.items["key"] = inMemoryStorageItem{
+		value:     value,
+		expiresAt: time.Now().Add(time.Minute),
+	}
+
+	count, logged, err := storage.CountAndLogTimestamp(ctx, "key", 1, time.Minute)
+	require.NoError(t, err)
+	require.True(t, logged)
+	require.Equal(t, 1, count)
+}
+
+func TestInMemoryStorageCountAndLogTimestampInvalidValue(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestStorage(t)
+
+	storage.items["key"] = inMemoryStorageItem{
+		value:     []byte("not-json"),
+		expiresAt: time.Now().Add(time.Minute),
+	}
+
+	count, logged, err := storage.CountAndLogTimestamp(ctx, "key", 1, time.Minute)
+	require.Zero(t, count)
+	require.False(t, logged)
+	require.Error(t, err)
 }
 
 func TestInMemoryStorageConcurrentIncrement(t *testing.T) {

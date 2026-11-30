@@ -2,6 +2,7 @@ package limiter
 
 import (
 	"context"
+	"encoding/json/v2"
 	"fmt"
 	"slices"
 	"strconv"
@@ -11,16 +12,42 @@ import (
 	"github.com/assaidy/moon"
 )
 
+// Storage persists the state used by [Algorithm] implementations.
+// Implementations must be safe for concurrent use.
 type Storage interface {
+	// Set stores value under key, replacing any existing value. The entry
+	// expires after ttl; a negative ttl means it does not expire.
 	Set(ctx context.Context, key string, value []byte, ttl time.Duration) error
+
+	// Get returns the value stored under key. It returns (nil, nil) when the
+	// key is missing or its entry has expired.
 	Get(ctx context.Context, key string) ([]byte, error)
+
+	// Increment atomically adds one to the integer stored under key and returns
+	// the new value. A missing or expired key starts at one. The entry expires
+	// after ttl; a negative ttl means it does not expire.
 	Increment(ctx context.Context, key string, ttl time.Duration) (int, error)
+
+	// CountAndLogTimestamp atomically removes timestamps older than ttl and,
+	// when fewer than max remain, appends the current time as a new timestamp.
+	// ttl is the sliding window length. It returns the number of timestamps
+	// within the window and whether the current time was logged. The count
+	// includes the new timestamp when logged is true; otherwise it is the
+	// number of timestamps already in the window.
+	CountAndLogTimestamp(ctx context.Context, key string, max int, ttl time.Duration) (int, bool, error)
 }
 
 var _ Storage = (*InMemoryStorage)(nil)
 
-// InMemoryStorage is an in-memory [Storage] whose expired-item cleanup can be
-// started and stopped explicitly.
+// InMemoryStorage is an in-memory [Storage].
+//
+// Expired entries are skipped lazily when accessed. They can also be removed
+// periodically by starting [InMemoryStorage.StartCleanup], which runs a
+// background goroutine until [InMemoryStorage.StopCleanup] is called. Cleanup
+// is optional and may be started and stopped multiple times.
+//
+// The zero value is not usable; construct one with [NewInMemoryStorage].
+// InMemoryStorage is safe for concurrent use.
 type InMemoryStorage struct {
 	items map[string]inMemoryStorageItem
 	mu    sync.RWMutex
@@ -39,6 +66,9 @@ func (me inMemoryStorageItem) expired() bool {
 	return !me.expiresAt.IsZero() && !time.Now().Before(me.expiresAt)
 }
 
+// NewInMemoryStorage returns an empty [uinMemoryStorage]. Cleanup is not
+// started; call [uinMemoryStorage.StartCleanup] to remove expired entries
+// periodically.
 func NewInMemoryStorage() *InMemoryStorage {
 	return &InMemoryStorage{
 		items: make(map[string]inMemoryStorageItem),
@@ -63,7 +93,7 @@ func (me *InMemoryStorage) Set(ctx context.Context, key string, value []byte, tt
 		return nil
 	}
 	var expiresAt time.Time
-	if ttl > 0 {
+	if ttl >= 0 {
 		expiresAt = time.Now().Add(ttl)
 	}
 
@@ -79,7 +109,7 @@ func (me *InMemoryStorage) Increment(ctx context.Context, key string, ttl time.D
 		return 0, nil
 	}
 	var expiresAt time.Time
-	if ttl > 0 {
+	if ttl >= 0 {
 		expiresAt = time.Now().Add(ttl)
 	}
 
@@ -100,6 +130,54 @@ func (me *InMemoryStorage) Increment(ctx context.Context, key string, ttl time.D
 	return intValue + 1, nil
 }
 
+// CountAndLogTimestamp implements [Storage].
+func (me *InMemoryStorage) CountAndLogTimestamp(ctx context.Context, key string, max int, ttl time.Duration) (int, bool, error) {
+	me.mu.Lock()
+	defer me.mu.Unlock()
+
+	var timestamps []time.Time
+	if e := me.items[key]; len(e.value) > 0 && !e.expired() {
+		if err := json.Unmarshal(e.value, &timestamps); err != nil {
+			return 0, false, err
+		}
+	}
+
+	now := time.Now()
+	start := now.Add(-ttl)
+
+	filtered := timestamps[:0] // reuse memory
+	for _, timestamp := range timestamps {
+		if timestamp.After(start) {
+			filtered = append(filtered, timestamp)
+		}
+	}
+
+	if len(filtered) >= max {
+		return len(filtered), false, nil
+	}
+
+	filtered = append(filtered, now)
+
+	value, err := json.Marshal(filtered)
+	if err != nil {
+		return 0, false, err
+	}
+
+	me.items[key] = inMemoryStorageItem{
+		value:     value,
+		expiresAt: now.Add(ttl),
+	}
+
+	return len(filtered), true, nil
+}
+
+// StartCleanup starts a background goroutine that periodically removes expired
+// entries. The optional d is the interval between runs and must be positive;
+// when omitted, [time.Minute] is used.
+//
+// Calling StartCleanup while cleanup is already running is a no-op. Cleanup may
+// be restarted after [uinMemoryStorage.StopCleanup]. It panics if more than one
+// interval is provided or the interval is not positive.
 func (me *InMemoryStorage) StartCleanup(d ...time.Duration) {
 	tick := time.Minute
 	if n := len(d); n > 0 {
@@ -143,6 +221,9 @@ func (me *InMemoryStorage) StartCleanup(d ...time.Duration) {
 	}()
 }
 
+// StopCleanup stops the goroutine started by
+// [uinMemoryStorage.StartCleanup] and waits for it to exit. It is a no-op when
+// cleanup is not running.
 func (me *InMemoryStorage) StopCleanup() {
 	me.cleanupMu.Lock()
 	defer me.cleanupMu.Unlock()

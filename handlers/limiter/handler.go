@@ -1,3 +1,26 @@
+// Package limiter provides a handler that limits request rates per key.
+// Register the handler returned by [New] as a middleware:
+//
+//	app.UseAll(limiter.New(
+//		limiter.WithLimit(100),
+//		limiter.WithWindow(60),
+//	))
+//
+// Each request is identified by a key produced by [WithKeyGenerator], by
+// default the client's remote IP, and is passed to the configured [Algorithm].
+// Denied requests are answered with [moon.ErrTooManyRequests]; allowed requests
+// continue the chain. By default, a sliding-counter algorithm allows 5 requests
+// per 60-second window and state is kept in an in-memory storage.
+//
+// Responses carry X-RateLimit-Limit, X-RateLimit-Remaining and
+// X-RateLimit-Reset headers, and denied responses also carry Retry-After.
+// Headers can be disabled with [WithResponseHeaders].
+//
+// Choose a different algorithm with [WithAlgorithm]:
+//
+//	limiter.New(limiter.WithAlgorithm(limiter.NewSlidingLogAlgorithm()))
+//
+// and provide a custom storage implementation with [WithStorage].
 package limiter
 
 import (
@@ -7,18 +30,36 @@ import (
 	"github.com/assaidy/moon"
 )
 
+// New returns a handler built from sensible defaults, customized by the given
+// options, then register the returned handler in the chain:
+//
+//	app.UseAll(limiter.New())
+//	app.UseAll(limiter.New(limiter.WithLimit(100), limiter.WithWindow(60)))
+//
+// Each request is identified by a key (see [WithKeyGenerator]) and passed to
+// the configured [Algorithm]. Allowed requests run the chain; denied requests
+// are answered with [moon.ErrTooManyRequests]. When response headers are
+// enabled, the result is written to X-RateLimit-Limit, X-RateLimit-Remaining
+// and X-RateLimit-Reset, plus Retry-After on denials.
+//
+// Defaults: limit 5, window 60 seconds, keyed by the client's remote IP,
+// [NewSlidingCounterAlgorithm], a new [InMemoryStorage] with cleanup started,
+// and response headers enabled.
 func New(opts ...Option) moon.Handler {
 	options := options{
 		limit:        5,
 		window:       60,
 		keyGenerator: defaultKeyGenerator,
-		algorithm:    NewFixedWindowAlgorithm(),
-		storage:      NewInMemoryStorage(),
+		algorithm:    NewSlidingCounterAlgorithm(),
 		sendHeaders:  true,
 	}
-
 	for _, opt := range opts {
 		opt(&options)
+	}
+	if options.storage == nil {
+		ims := NewInMemoryStorage()
+		ims.StartCleanup()
+		options.storage = ims
 	}
 
 	return func(ctx *moon.Context) error {
@@ -31,6 +72,7 @@ func New(opts ...Option) moon.Handler {
 			return moon.ErrInternalServerError.WithDetails(err)
 		}
 
+		// TODO: instead of returning internal error, fall back to limit and log WARN using app logger.
 		limit := options.limit
 		if options.limitFunc != nil {
 			limit, err = options.limitFunc(ctx)
@@ -79,6 +121,8 @@ func setResponseHeaders(ctx *moon.Context, result Result) {
 	}
 }
 
+// options holds the configuration of the handler returned by [New]. All fields
+// are private; pass [Option]s to [New] to configure it.
 type options struct {
 	skip         func(*moon.Context) bool
 	keyGenerator func(*moon.Context) (string, error)
@@ -91,14 +135,27 @@ type options struct {
 	sendHeaders  bool
 }
 
+// Option configures the handler returned by [New]. Pass them to [New]:
+//
+//	app.UseAll(limiter.New(limiter.WithLimit(100), limiter.WithWindow(60)))
 type Option func(opts *options)
 
+// WithSkip bypasses the limiter for requests where f returns true. The chain
+// still runs: no key is derived, no limit is checked, and no rate limit headers
+// are set. Pass it to [New].
+//
+// Default: nil (nothing is skipped).
 func WithSkip(f func(*moon.Context) bool) Option {
 	return func(opts *options) {
 		opts.skip = f
 	}
 }
 
+// WithKeyGenerator sets the function deriving the rate limit key from a
+// request. An error fails the request with [moon.ErrInternalServerError]. It
+// panics if f is nil. Pass it to [New].
+//
+// Default: the client's remote IP.
 func WithKeyGenerator(f func(*moon.Context) (string, error)) Option {
 	moon.Assert(f != nil, "key generator func cannot be nil")
 	return func(opts *options) {
@@ -115,6 +172,10 @@ func defaultKeyGenerator(ctx *moon.Context) (string, error) {
 	return ip, nil
 }
 
+// WithLimit sets the maximum number of requests allowed per window. It panics
+// on a negative limit. Pass it to [New].
+//
+// Default: 5.
 func WithLimit(i int) Option {
 	moon.Assert(i >= 0)
 	return func(opts *options) {
@@ -122,13 +183,21 @@ func WithLimit(i int) Option {
 	}
 }
 
-// negative results will panic
+// WithLimitFunc sets a function deriving the limit per request, overriding
+// [WithLimit]. An error or a negative result fails the request with
+// [moon.ErrInternalServerError]. Pass it to [New].
+//
+// Default: nil (disabled; [WithLimit] is used).
 func WithLimitFunc(f func(*moon.Context) (int, error)) Option {
 	return func(opts *options) {
 		opts.limitFunc = f
 	}
 }
 
+// WithWindow sets the length of the rate limit window in seconds. It panics on
+// a non-positive window. Pass it to [New].
+//
+// Default: 60.
 func WithWindow(i int) Option {
 	moon.Assert(i > 0)
 	return func(opts *options) {
@@ -136,27 +205,45 @@ func WithWindow(i int) Option {
 	}
 }
 
-// if nill, window will be used otherwize window will be ignored and func will be used
-// same window value logic applies to this also.
+// WithWindowFunc sets a function deriving the window in seconds per request,
+// overriding [WithWindow]. An error or a non-positive result fails the request
+// with [moon.ErrInternalServerError]. Pass it to [New].
+//
+// Default: nil (disabled; [WithWindow] is used).
 func WithWindowFunc(f func(*moon.Context) (int, error)) Option {
 	return func(opts *options) {
 		opts.windowFunc = f
 	}
 }
 
+// WithAlgorithm sets the [Algorithm] deciding whether a request is allowed. It
+// panics if s is nil. Pass it to [New].
+//
+// Default: [NewSlidingCounterAlgorithm].
 func WithAlgorithm(s Algorithm) Option {
+	moon.Assert(s != nil, "algorithm cannot be nil")
 	return func(opts *options) {
 		opts.algorithm = s
 	}
 }
 
+// WithStorage sets the [Storage] used to persist rate limit state. It panics if
+// s is nil. Pass it to [New].
+//
+// Default: a new [InMemoryStorage] whose cleanup is started when [New] is
+// called.
 func WithStorage(s Storage) Option {
-	moon.Assert(s != nil, "sotrage cannot be nil")
+	moon.Assert(s != nil, "storage cannot be nil")
 	return func(opts *options) {
 		opts.storage = s
 	}
 }
 
+// WithResponseHeaders controls whether rate limit headers are written on
+// responses: X-RateLimit-Limit, X-RateLimit-Remaining and X-RateLimit-Reset,
+// plus Retry-After on denials. Pass it to [New].
+//
+// Default: true.
 func WithResponseHeaders(b bool) Option {
 	return func(opts *options) {
 		opts.sendHeaders = b

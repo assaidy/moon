@@ -11,12 +11,14 @@ import (
 )
 
 type stubStorage struct {
-	setErr       error
-	getErr       error
-	incrementErr error
-	closeErr     error
+	setErr         error
+	getErr         error
+	incrementErr   error
+	countAndLogErr error
+	closeErr       error
 
 	values map[string][]byte
+	logs   map[string][]time.Time
 	keys   []string
 	ttls   []time.Duration
 }
@@ -64,6 +66,36 @@ func (me *stubStorage) Increment(_ context.Context, key string, ttl time.Duratio
 	}
 	me.values[key] = []byte(strconv.Itoa(count))
 	return count, nil
+}
+
+func (me *stubStorage) CountAndLogTimestamp(_ context.Context, key string, max int, ttl time.Duration) (int, bool, error) {
+	if me.countAndLogErr != nil {
+		return 0, false, me.countAndLogErr
+	}
+
+	if me.logs == nil {
+		me.logs = make(map[string][]time.Time)
+	}
+
+	now := time.Now()
+	cutoff := now.Add(-ttl)
+
+	timestamps := me.logs[key]
+	filtered := timestamps[:0]
+	for _, timestamp := range timestamps {
+		if timestamp.After(cutoff) {
+			filtered = append(filtered, timestamp)
+		}
+	}
+
+	if len(filtered) >= max {
+		me.logs[key] = filtered
+		return len(filtered), false, nil
+	}
+
+	filtered = append(filtered, now)
+	me.logs[key] = filtered
+	return len(filtered), true, nil
 }
 
 func (me *stubStorage) Close() error {
@@ -341,4 +373,119 @@ func TestSlidingCounterAlgorithmParseError(t *testing.T) {
 
 func TestSlidingCounterKey(t *testing.T) {
 	require.Equal(t, "limiter:sliding_counter:client:42", slidingCounterKey("client", 42))
+}
+
+func assertSlidingLogReset(t *testing.T, reset int64, window int, before, after time.Time) {
+	t.Helper()
+
+	require.GreaterOrEqual(t, reset, before.Add(time.Duration(window)*time.Second).UnixNano())
+	require.LessOrEqual(t, reset, after.Add(time.Duration(window)*time.Second).UnixNano())
+}
+
+func TestSlidingLogAlgorithmAllowsUpToLimit(t *testing.T) {
+	const (
+		limit  = 3
+		window = 60
+	)
+
+	ctx := context.Background()
+	storage := &stubStorage{}
+	algorithm := NewSlidingLogAlgorithm()
+
+	for wantRemaining := limit - 1; wantRemaining >= 0; wantRemaining-- {
+		before := time.Now()
+		result, err := algorithm.Check(ctx, "client", limit, window, storage)
+		after := time.Now()
+
+		require.NoError(t, err)
+		require.True(t, result.Allowed)
+		require.Equal(t, limit, result.Limit)
+		require.Equal(t, wantRemaining, result.Remaining)
+		require.Zero(t, result.RetryAfter)
+		assertSlidingLogReset(t, result.Reset, window, before, after)
+	}
+}
+
+func TestSlidingLogAlgorithmDeniesAfterLimit(t *testing.T) {
+	const (
+		limit  = 2
+		window = 60
+	)
+
+	ctx := context.Background()
+	storage := &stubStorage{}
+	algorithm := NewSlidingLogAlgorithm()
+
+	for range limit {
+		result, err := algorithm.Check(ctx, "client", limit, window, storage)
+		require.NoError(t, err)
+		require.True(t, result.Allowed)
+	}
+
+	before := time.Now()
+	result, err := algorithm.Check(ctx, "client", limit, window, storage)
+	after := time.Now()
+
+	require.NoError(t, err)
+	require.False(t, result.Allowed)
+	require.Equal(t, limit, result.Limit)
+	require.Zero(t, result.Remaining)
+	require.Equal(t, window, result.RetryAfter)
+	assertSlidingLogReset(t, result.Reset, window, before, after)
+
+	// Denied requests are not logged.
+	require.Len(t, storage.logs[slidingLogKey("client")], limit)
+}
+
+func TestSlidingLogAlgorithmZeroLimitDeniesFirstRequest(t *testing.T) {
+	storage := &stubStorage{}
+
+	result, err := NewSlidingLogAlgorithm().Check(context.Background(), "client", 0, 60, storage)
+	require.NoError(t, err)
+	require.False(t, result.Allowed)
+	require.Zero(t, result.Remaining)
+	require.Equal(t, 60, result.RetryAfter)
+	require.Empty(t, storage.logs[slidingLogKey("client")])
+}
+
+func TestSlidingLogAlgorithmIgnoresExpiredTimestamps(t *testing.T) {
+	const (
+		limit  = 1
+		window = 1
+	)
+
+	storage := &stubStorage{
+		logs: map[string][]time.Time{
+			slidingLogKey("client"): {time.Now().Add(-2 * time.Second)},
+		},
+	}
+
+	result, err := NewSlidingLogAlgorithm().Check(context.Background(), "client", limit, window, storage)
+	require.NoError(t, err)
+	require.True(t, result.Allowed)
+	require.Zero(t, result.Remaining)
+	require.Zero(t, result.RetryAfter)
+	require.Len(t, storage.logs[slidingLogKey("client")], 1)
+}
+
+func TestSlidingLogAlgorithmUsesNamespacedKey(t *testing.T) {
+	storage := &stubStorage{}
+
+	_, err := NewSlidingLogAlgorithm().Check(context.Background(), "client", 1, 60, storage)
+	require.NoError(t, err)
+	require.Contains(t, storage.logs, slidingLogKey("client"))
+}
+
+func TestSlidingLogAlgorithmStorageError(t *testing.T) {
+	storageErr := errors.New("storage unavailable")
+	storage := &stubStorage{countAndLogErr: storageErr}
+
+	result, err := NewSlidingLogAlgorithm().Check(context.Background(), "client", 1, 60, storage)
+	require.Zero(t, result)
+	require.ErrorIs(t, err, storageErr)
+	require.ErrorContains(t, err, "failed to count and log timestamp")
+}
+
+func TestSlidingLogKey(t *testing.T) {
+	require.Equal(t, "limiter:sliding_log:client", slidingLogKey("client"))
 }

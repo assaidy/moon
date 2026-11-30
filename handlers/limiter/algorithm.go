@@ -11,22 +11,35 @@ import (
 type Result struct {
 	// Allowed reports whether the request may proceed.
 	Allowed bool
+
 	// Limit is the maximum number of requests permitted in the current window.
 	Limit int
+
 	// Remaining is the number of requests left in the current window.
 	// It is zero when the request is denied.
 	Remaining int
+
 	// Reset is the Unix timestamp in nanoseconds when the current window ends.
 	Reset int64
+
 	// RetryAfter is the number of seconds to wait before retrying.
 	// It is zero when the request is allowed.
 	RetryAfter int
 }
 
+// Algorithm decides whether a request identified by key may proceed within a
+// window of the given number of seconds. Implementations use storage to keep
+// their state and must be safe for concurrent use when storage is.
 type Algorithm interface {
+	// Check evaluates the request against key and reports whether it is allowed.
+	// limit is the maximum number of requests permitted in window seconds.
+	// Check must return a Result even when the request is denied; the error is
+	// reserved for storage or internal failures.
 	Check(ctx context.Context, key string, limit int, window int, storage Storage) (Result, error)
 }
 
+// NewFixedWindowAlgorithm returns an [Algorithm] that resets the count at the
+// start of every window seconds.
 func NewFixedWindowAlgorithm() Algorithm {
 	return &fixedWindowAlgorithm{}
 }
@@ -69,6 +82,8 @@ func fixedWindowKey(key string, windowId int64) string {
 	return fmt.Sprintf("limiter:fixed_window:%s:%d", key, windowId)
 }
 
+// NewSlidingCounterAlgorithm returns an [Algorithm] that weights the previous
+// window's count by how much of it still overlaps the current window.
 func NewSlidingCounterAlgorithm() Algorithm {
 	return &slidingCounterAlgorithm{}
 }
@@ -142,3 +157,46 @@ func (me *slidingCounterAlgorithm) Check(ctx context.Context, key string, limit 
 func slidingCounterKey(key string, windowId int64) string {
 	return fmt.Sprintf("limiter:sliding_counter:%s:%d", key, windowId)
 }
+
+// NewSlidingLogAlgorithm returns an [Algorithm] that keeps a timestamp log and
+// allows a request when fewer than limit timestamps fall within the window.
+func NewSlidingLogAlgorithm() Algorithm {
+	return &slidingLogAlgorithm{}
+}
+
+type slidingLogAlgorithm struct{}
+
+// Check implements [Algorithm].
+func (me *slidingLogAlgorithm) Check(ctx context.Context, key string, limit int, window int, storage Storage) (Result, error) {
+	now := time.Now()
+	windowDuration := time.Duration(window) * time.Second
+	reset := now.Add(windowDuration).UnixNano()
+
+	count, ok, err := storage.CountAndLogTimestamp(ctx, slidingLogKey(key), limit, windowDuration)
+	if err != nil {
+		return Result{}, fmt.Errorf("failed to count and log timestamp: %w", err)
+	}
+
+	if !ok {
+		return Result{
+			Allowed:    false,
+			Limit:      limit,
+			Remaining:  0,
+			Reset:      reset,
+			RetryAfter: window,
+		}, nil
+	}
+
+	return Result{
+		Allowed:   true,
+		Limit:     limit,
+		Remaining: limit - count,
+		Reset:     reset,
+	}, nil
+}
+
+func slidingLogKey(key string) string {
+	return fmt.Sprintf("limiter:sliding_log:%s", key)
+}
+
+// TODO: add token bucket algorithm
