@@ -30,11 +30,10 @@ type Storage interface {
 
 	// CountAndLogTimestamp atomically removes timestamps older than ttl and,
 	// when fewer than max remain, appends the current time as a new timestamp.
-	// ttl is the sliding window length. It returns the number of timestamps
-	// within the window and whether the current time was logged. The count
-	// includes the new timestamp when logged is true; otherwise it is the
-	// number of timestamps already in the window.
-	CountAndLogTimestamp(ctx context.Context, key string, max int, ttl time.Duration) (int, bool, error)
+	// ttl is the sliding window length. The result reports the count within the
+	// window and the oldest timestamp, which callers can use to compute when
+	// the next request will be allowed.
+	CountAndLogTimestamp(ctx context.Context, key string, max int, ttl time.Duration) (TimestampLogResult, error)
 
 	// TakeToken atomically refills the token bucket stored under key and, when
 	// at least one token is available, consumes one. capacity is the maximum
@@ -48,6 +47,21 @@ type Storage interface {
 	// It returns the number of tokens remaining and whether one was consumed.
 	// The bucket is refilled and kept up to date even when no token is taken.
 	TakeToken(ctx context.Context, key string, capacity, refillRate float64) (float64, bool, error)
+}
+
+// TimestampLogResult reports the state of a sliding-window timestamp log after
+// [Storage.CountAndLogTimestamp] runs.
+type TimestampLogResult struct {
+	// Count is the number of timestamps within the window. It includes the
+	// current timestamp when Logged is true.
+	Count int
+
+	// Logged reports whether the current time was appended to the log.
+	Logged bool
+
+	// Oldest is the oldest timestamp within the window, or the zero time when
+	// the log is empty.
+	Oldest time.Time
 }
 
 var _ Storage = (*InMemoryStorage)(nil)
@@ -144,14 +158,14 @@ func (me *InMemoryStorage) Increment(ctx context.Context, key string, ttl time.D
 }
 
 // CountAndLogTimestamp implements [Storage].
-func (me *InMemoryStorage) CountAndLogTimestamp(ctx context.Context, key string, max int, ttl time.Duration) (int, bool, error) {
+func (me *InMemoryStorage) CountAndLogTimestamp(ctx context.Context, key string, max int, ttl time.Duration) (TimestampLogResult, error) {
 	me.mu.Lock()
 	defer me.mu.Unlock()
 
 	var timestamps []time.Time
 	if e := me.items[key]; len(e.value) > 0 && !e.expired() {
 		if err := json.Unmarshal(e.value, &timestamps); err != nil {
-			return 0, false, err
+			return TimestampLogResult{}, err
 		}
 	}
 
@@ -166,14 +180,18 @@ func (me *InMemoryStorage) CountAndLogTimestamp(ctx context.Context, key string,
 	}
 
 	if len(filtered) >= max {
-		return len(filtered), false, nil
+		result := TimestampLogResult{Count: len(filtered)}
+		if len(filtered) > 0 {
+			result.Oldest = filtered[0]
+		}
+		return result, nil
 	}
 
 	filtered = append(filtered, now)
 
 	value, err := json.Marshal(filtered)
 	if err != nil {
-		return 0, false, err
+		return TimestampLogResult{}, err
 	}
 
 	me.items[key] = inMemoryStorageItem{
@@ -181,7 +199,11 @@ func (me *InMemoryStorage) CountAndLogTimestamp(ctx context.Context, key string,
 		expiresAt: now.Add(ttl),
 	}
 
-	return len(filtered), true, nil
+	return TimestampLogResult{
+		Count:  len(filtered),
+		Logged: true,
+		Oldest: filtered[0],
+	}, nil
 }
 
 type tokenBucket struct {

@@ -163,8 +163,9 @@ This is exact: there is no fixed boundary and no burst beyond the limit. The cos
 is memory proportional to `limit` per key, because every allowed timestamp is
 stored.
 
-`Reset` is `window` seconds after the request. `Retry-After` is the full window,
-which is conservative: the oldest timestamp may expire sooner.
+`Reset` is `window` seconds after the request. `Retry-After` is the time until
+the oldest timestamp leaves the window, rounded up to whole seconds.
+A zero limit never allows a request, so it falls back to the full window.
 
 ### Sliding window counter
 
@@ -448,8 +449,14 @@ type Storage interface {
     Set(ctx context.Context, key string, value []byte, ttl time.Duration) error
     Get(ctx context.Context, key string) ([]byte, error)
     Increment(ctx context.Context, key string, ttl time.Duration) (int, error)
-    CountAndLogTimestamp(ctx context.Context, key string, max int, ttl time.Duration) (int, bool, error)
+    CountAndLogTimestamp(ctx context.Context, key string, max int, ttl time.Duration) (TimestampLogResult, error)
     TakeToken(ctx context.Context, key string, capacity, refillRate float64) (float64, bool, error)
+}
+
+type TimestampLogResult struct {
+    Count  int
+    Logged bool
+    Oldest time.Time
 }
 ```
 
@@ -459,8 +466,10 @@ type Storage interface {
 - `Increment` atomically adds one and returns the new value. A missing or expired
   key starts at one.
 - `CountAndLogTimestamp` atomically removes timestamps older than `ttl`, then
-  appends the current time when fewer than `max` remain. It returns the count and
-  whether the current timestamp was logged.
+  appends the current time when fewer than `max` remain. It returns the count,
+  whether the current timestamp was logged, and the oldest timestamp still in the
+  window. The oldest timestamp lets callers compute when the next request can be
+  allowed.
 - `TakeToken` atomically refills a token bucket and consumes one token when
   available. A missing or expired bucket starts full.
 
@@ -657,8 +666,14 @@ type Storage interface {
     Set(ctx context.Context, key string, value []byte, ttl time.Duration) error
     Get(ctx context.Context, key string) ([]byte, error)
     Increment(ctx context.Context, key string, ttl time.Duration) (int, error)
-    CountAndLogTimestamp(ctx context.Context, key string, max int, ttl time.Duration) (int, bool, error)
+    CountAndLogTimestamp(ctx context.Context, key string, max int, ttl time.Duration) (TimestampLogResult, error)
     TakeToken(ctx context.Context, key string, capacity, refillRate float64) (float64, bool, error)
+}
+
+type TimestampLogResult struct {
+    Count  int
+    Logged bool
+    Oldest time.Time
 }
 
 type InMemoryStorage struct { /* ... */ }

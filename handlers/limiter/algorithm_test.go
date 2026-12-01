@@ -71,9 +71,9 @@ func (me *stubStorage) Increment(_ context.Context, key string, ttl time.Duratio
 	return count, nil
 }
 
-func (me *stubStorage) CountAndLogTimestamp(_ context.Context, key string, max int, ttl time.Duration) (int, bool, error) {
+func (me *stubStorage) CountAndLogTimestamp(_ context.Context, key string, max int, ttl time.Duration) (TimestampLogResult, error) {
 	if me.countAndLogErr != nil {
-		return 0, false, me.countAndLogErr
+		return TimestampLogResult{}, me.countAndLogErr
 	}
 
 	if me.logs == nil {
@@ -93,12 +93,20 @@ func (me *stubStorage) CountAndLogTimestamp(_ context.Context, key string, max i
 
 	if len(filtered) >= max {
 		me.logs[key] = filtered
-		return len(filtered), false, nil
+		result := TimestampLogResult{Count: len(filtered)}
+		if len(filtered) > 0 {
+			result.Oldest = filtered[0]
+		}
+		return result, nil
 	}
 
 	filtered = append(filtered, now)
 	me.logs[key] = filtered
-	return len(filtered), true, nil
+	return TimestampLogResult{
+		Count:  len(filtered),
+		Logged: true,
+		Oldest: filtered[0],
+	}, nil
 }
 
 func (me *stubStorage) TakeToken(_ context.Context, key string, capacity, refillRate float64) (float64, bool, error) {
@@ -465,6 +473,29 @@ func TestSlidingLogAlgorithmDeniesAfterLimit(t *testing.T) {
 	require.Len(t, storage.logs[slidingLogKey("client")], limit)
 }
 
+func TestSlidingLogAlgorithmRetryAfterUsesOldestTimestamp(t *testing.T) {
+	const (
+		limit  = 3
+		window = 60
+	)
+
+	now := time.Now()
+	storage := &stubStorage{
+		logs: map[string][]time.Time{
+			slidingLogKey("client"): {
+				now.Add(-30 * time.Second),
+				now.Add(-20 * time.Second),
+				now.Add(-10 * time.Second),
+			},
+		},
+	}
+
+	result, err := checkSlidingWindowLog(context.Background(), "client", limit, window, storage)
+	require.NoError(t, err)
+	require.False(t, result.allowed)
+	require.Equal(t, 30, result.retryAfter)
+}
+
 func TestSlidingLogAlgorithmZeroLimitDeniesFirstRequest(t *testing.T) {
 	storage := &stubStorage{}
 
@@ -474,6 +505,19 @@ func TestSlidingLogAlgorithmZeroLimitDeniesFirstRequest(t *testing.T) {
 	require.Zero(t, result.remaining)
 	require.Equal(t, 60, result.retryAfter)
 	require.Empty(t, storage.logs[slidingLogKey("client")])
+}
+
+func TestSlidingLogAlgorithmZeroLimitNeverAllows(t *testing.T) {
+	storage := &stubStorage{
+		logs: map[string][]time.Time{
+			slidingLogKey("client"): {time.Now().Add(-time.Second)},
+		},
+	}
+
+	result, err := checkSlidingWindowLog(context.Background(), "client", 0, 60, storage)
+	require.NoError(t, err)
+	require.False(t, result.allowed)
+	require.Equal(t, 60, result.retryAfter)
 }
 
 func TestSlidingLogAlgorithmIgnoresExpiredTimestamps(t *testing.T) {

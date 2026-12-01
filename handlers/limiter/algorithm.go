@@ -105,25 +105,39 @@ func checkSlidingWindowLog(ctx context.Context, key string, limit int, window in
 	windowDuration := time.Duration(window) * time.Second
 	reset := now.Add(windowDuration).UnixNano()
 
-	count, ok, err := storage.CountAndLogTimestamp(ctx, slidingLogKey(key), limit, windowDuration)
+	entry, err := storage.CountAndLogTimestamp(ctx, slidingLogKey(key), limit, windowDuration)
 	if err != nil {
 		return result{}, fmt.Errorf("failed to count and log timestamp: %w", err)
 	}
 
-	if !ok {
+	if !entry.Logged {
+		// Retry once the oldest timestamp leaves the window. A zero limit never
+		// allows a request, so fall back to the full window.
+		retryAfter := window
+		if limit > 0 && !entry.Oldest.IsZero() {
+			elapsed := now.Sub(entry.Oldest)
+			if elapsed < 0 {
+				elapsed = 0
+			}
+			retryAfter = int(math.Ceil((windowDuration - elapsed).Seconds()))
+			if retryAfter < 1 {
+				retryAfter = 1
+			}
+		}
+
 		return result{
 			allowed:    false,
 			limit:      limit,
 			remaining:  0,
 			reset:      reset,
-			retryAfter: window,
+			retryAfter: retryAfter,
 		}, nil
 	}
 
 	return result{
 		allowed:   true,
 		limit:     limit,
-		remaining: limit - count,
+		remaining: limit - entry.Count,
 		reset:     reset,
 	}, nil
 }

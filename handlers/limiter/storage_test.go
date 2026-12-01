@@ -168,16 +168,18 @@ func TestInMemoryStorageCountAndLogTimestamp(t *testing.T) {
 
 	const max = 3
 	for want := 1; want <= max; want++ {
-		count, logged, err := storage.CountAndLogTimestamp(ctx, "key", max, time.Minute)
+		result, err := storage.CountAndLogTimestamp(ctx, "key", max, time.Minute)
 		require.NoError(t, err)
-		require.True(t, logged)
-		require.Equal(t, want, count)
+		require.True(t, result.Logged)
+		require.Equal(t, want, result.Count)
+		require.NotZero(t, result.Oldest)
 	}
 
-	count, logged, err := storage.CountAndLogTimestamp(ctx, "key", max, time.Minute)
+	result, err := storage.CountAndLogTimestamp(ctx, "key", max, time.Minute)
 	require.NoError(t, err)
-	require.False(t, logged)
-	require.Equal(t, max, count)
+	require.False(t, result.Logged)
+	require.Equal(t, max, result.Count)
+	require.NotZero(t, result.Oldest)
 
 	// Denied requests must not be logged.
 	value, err := storage.Get(ctx, "key")
@@ -198,10 +200,11 @@ func TestInMemoryStorageCountAndLogTimestampDropsExpired(t *testing.T) {
 		expiresAt: time.Now().Add(time.Minute),
 	}
 
-	count, logged, err := storage.CountAndLogTimestamp(ctx, "key", 1, time.Minute)
+	count, err := storage.CountAndLogTimestamp(ctx, "key", 1, time.Minute)
 	require.NoError(t, err)
-	require.True(t, logged)
-	require.Equal(t, 1, count)
+	require.True(t, count.Logged)
+	require.Equal(t, 1, count.Count)
+	require.NotZero(t, count.Oldest)
 }
 
 func TestInMemoryStorageCountAndLogTimestampInvalidValue(t *testing.T) {
@@ -213,9 +216,8 @@ func TestInMemoryStorageCountAndLogTimestampInvalidValue(t *testing.T) {
 		expiresAt: time.Now().Add(time.Minute),
 	}
 
-	count, logged, err := storage.CountAndLogTimestamp(ctx, "key", 1, time.Minute)
-	require.Zero(t, count)
-	require.False(t, logged)
+	result, err := storage.CountAndLogTimestamp(ctx, "key", 1, time.Minute)
+	require.Zero(t, result)
 	require.Error(t, err)
 }
 
