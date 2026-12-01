@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -335,4 +336,142 @@ func TestInMemoryStorageStartCleanupValidation(t *testing.T) {
 		storage.StartCleanup()
 		storage.StopCleanup()
 	})
+}
+
+func TestInMemoryStorageTakeToken(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestStorage(t)
+
+	// A missing bucket starts full.
+	for want := 2.0; want >= 0; want-- {
+		tokens, ok, err := storage.TakeToken(ctx, "key", 3, 0)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, want, tokens)
+	}
+
+	tokens, ok, err := storage.TakeToken(ctx, "key", 3, 0)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Zero(t, tokens)
+}
+
+func TestInMemoryStorageTakeTokenZeroCapacity(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestStorage(t)
+
+	tokens, ok, err := storage.TakeToken(ctx, "key", 0, 1)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Zero(t, tokens)
+}
+
+func TestInMemoryStorageTakeTokenRefills(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestStorage(t)
+
+	value, err := json.Marshal(tokenBucket{
+		Tokens:     0,
+		LastRefill: time.Now().Add(-2 * time.Second),
+	})
+	require.NoError(t, err)
+	storage.items["key"] = inMemoryStorageItem{value: value}
+
+	tokens, ok, err := storage.TakeToken(ctx, "key", 5, 1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.InDelta(t, 1.0, tokens, 0.01)
+}
+
+func TestInMemoryStorageTakeTokenZeroRefillNeverExpires(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestStorage(t)
+
+	_, ok, err := storage.TakeToken(ctx, "key", 1, 0)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.True(t, inMemoryItemExists(storage, "key"))
+
+	tokens, ok, err := storage.TakeToken(ctx, "key", 1, 0)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Zero(t, tokens)
+}
+
+func TestInMemoryStorageTakeTokenExpiredBucketStartsFull(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestStorage(t)
+
+	storage.items["key"] = inMemoryStorageItem{
+		value:     []byte(`{"tokens":0,"last_refill":"2999-01-01T00:00:00Z"}`),
+		expiresAt: time.Now().Add(-time.Second),
+	}
+
+	tokens, ok, err := storage.TakeToken(ctx, "key", 2, 1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, 1.0, tokens)
+}
+
+func TestInMemoryStorageTakeTokenNegativeParams(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestStorage(t)
+
+	_, _, err := storage.TakeToken(ctx, "key", -1, 1)
+	require.ErrorContains(t, err, "cannot be negative")
+
+	_, _, err = storage.TakeToken(ctx, "key", 1, -1)
+	require.ErrorContains(t, err, "cannot be negative")
+}
+
+func TestInMemoryStorageTakeTokenInvalidValue(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestStorage(t)
+
+	storage.items["key"] = inMemoryStorageItem{
+		value:     []byte("not-json"),
+		expiresAt: time.Now().Add(time.Minute),
+	}
+
+	_, _, err := storage.TakeToken(ctx, "key", 1, 1)
+	require.ErrorContains(t, err, "failed to unmarshal token bucket")
+}
+
+func TestInMemoryStorageConcurrentTakeToken(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestStorage(t)
+
+	const (
+		capacity = 100
+		workers  = 200
+	)
+
+	var (
+		wg      sync.WaitGroup
+		allowed atomic.Int64
+	)
+	errs := make(chan error, workers)
+
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, ok, err := storage.TakeToken(ctx, "key", capacity, 0)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if ok {
+				allowed.Add(1)
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+
+	require.Equal(t, int64(capacity), allowed.Load())
 }

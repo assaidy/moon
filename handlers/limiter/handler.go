@@ -18,12 +18,14 @@
 //
 // Choose a different algorithm with [WithAlgorithm]:
 //
-//	limiter.New(limiter.WithAlgorithm(limiter.NewSlidingLogAlgorithm()))
+//	limiter.New(limiter.WithAlgorithm(limiter.AlgorithmSlidingWindowLog))
 //
-// and provide a custom storage implementation with [WithStorage].
+// The token bucket algorithm is tuned with [WithCapacity] and [WithRefillRate].
+// Provide a custom storage implementation with [WithStorage].
 package limiter
 
 import (
+	"fmt"
 	"net"
 	"strconv"
 
@@ -43,14 +45,17 @@ import (
 // and X-RateLimit-Reset, plus Retry-After on denials.
 //
 // Defaults: limit 5, window 60 seconds, keyed by the client's remote IP,
-// [NewSlidingCounterAlgorithm], a new [InMemoryStorage] with cleanup started,
-// and response headers enabled.
+// [AlgorithmSlidingWindowCounter], a new [InMemoryStorage] with cleanup
+// started, and response headers enabled. The token bucket defaults to a
+// capacity of 60 and a refill rate of one token per second.
 func New(opts ...Option) moon.Handler {
 	options := options{
 		limit:        5,
 		window:       60,
+		capacity:     60,
+		refillRate:   1,
 		keyGenerator: defaultKeyGenerator,
-		algorithm:    NewSlidingCounterAlgorithm(),
+		algorithm:    AlgorithmSlidingWindowCounter,
 		sendHeaders:  true,
 	}
 	for _, opt := range opts {
@@ -72,30 +77,7 @@ func New(opts ...Option) moon.Handler {
 			return moon.ErrInternalServerError.WithDetails(err)
 		}
 
-		// TODO: instead of returning internal error, fall back to limit and log WARN using app logger.
-		limit := options.limit
-		if options.limitFunc != nil {
-			limit, err = options.limitFunc(ctx)
-			if err != nil {
-				return moon.ErrInternalServerError.WithDetails(err)
-			}
-			if limit < 0 {
-				return moon.ErrInternalServerError.WithDetails("negative limit returned from limit func")
-			}
-		}
-
-		window := options.window
-		if options.windowFunc != nil {
-			window, err = options.windowFunc(ctx)
-			if err != nil {
-				return moon.ErrInternalServerError.WithDetails(err)
-			}
-			if window <= 0 {
-				return moon.ErrInternalServerError.WithDetails("non-positive window returned from window func")
-			}
-		}
-
-		result, err := options.algorithm.Check(ctx, key, limit, window, options.storage)
+		result, err := checkRateLimit(ctx, key, options)
 		if err != nil {
 			return moon.ErrInternalServerError.WithDetails(err)
 		}
@@ -104,7 +86,7 @@ func New(opts ...Option) moon.Handler {
 			setResponseHeaders(ctx, result)
 		}
 
-		if !result.Allowed {
+		if !result.allowed {
 			return moon.ErrTooManyRequests
 		}
 
@@ -112,27 +94,31 @@ func New(opts ...Option) moon.Handler {
 	}
 }
 
-func setResponseHeaders(ctx *moon.Context, result Result) {
-	ctx.SetHeader("X-RateLimit-Limit", strconv.Itoa(result.Limit))
-	ctx.SetHeader("X-RateLimit-Remaining", strconv.Itoa(result.Remaining))
-	ctx.SetHeader("X-RateLimit-Reset", strconv.FormatInt(result.Reset, 10))
-	if !result.Allowed {
-		ctx.SetHeader("Retry-After", strconv.Itoa(result.RetryAfter))
+func setResponseHeaders(ctx *moon.Context, result result) {
+	ctx.SetHeader("X-RateLimit-Limit", strconv.Itoa(result.limit))
+	ctx.SetHeader("X-RateLimit-Remaining", strconv.Itoa(result.remaining))
+	ctx.SetHeader("X-RateLimit-Reset", strconv.FormatInt(result.reset, 10))
+	if !result.allowed {
+		ctx.SetHeader("Retry-After", strconv.Itoa(result.retryAfter))
 	}
 }
 
 // options holds the configuration of the handler returned by [New]. All fields
 // are private; pass [Option]s to [New] to configure it.
 type options struct {
-	skip         func(*moon.Context) bool
-	keyGenerator func(*moon.Context) (string, error)
-	limit        int
-	limitFunc    func(*moon.Context) (int, error)
-	window       int
-	windowFunc   func(*moon.Context) (int, error)
-	algorithm    Algorithm
-	storage      Storage
-	sendHeaders  bool
+	skip           func(*moon.Context) bool
+	keyGenerator   func(*moon.Context) (string, error)
+	limit          int
+	limitFunc      func(*moon.Context) (int, error)
+	window         int
+	windowFunc     func(*moon.Context) (int, error)
+	capacity       float64
+	capacityFunc   func(*moon.Context) (float64, error)
+	refillRate     float64
+	refillRateFunc func(*moon.Context) (float64, error)
+	algorithm      Algorithm
+	storage        Storage
+	sendHeaders    bool
 }
 
 // Option configures the handler returned by [New]. Pass them to [New]:
@@ -184,8 +170,9 @@ func WithLimit(i int) Option {
 }
 
 // WithLimitFunc sets a function deriving the limit per request, overriding
-// [WithLimit]. An error or a negative result fails the request with
-// [moon.ErrInternalServerError]. Pass it to [New].
+// [WithLimit]. An error fails the request with [moon.ErrInternalServerError]; a
+// negative result logs a warning and falls back to [WithLimit]. Pass it to
+// [New].
 //
 // Default: nil (disabled; [WithLimit] is used).
 func WithLimitFunc(f func(*moon.Context) (int, error)) Option {
@@ -206,8 +193,9 @@ func WithWindow(i int) Option {
 }
 
 // WithWindowFunc sets a function deriving the window in seconds per request,
-// overriding [WithWindow]. An error or a non-positive result fails the request
-// with [moon.ErrInternalServerError]. Pass it to [New].
+// overriding [WithWindow]. An error fails the request with
+// [moon.ErrInternalServerError]; a non-positive result logs a warning and falls
+// back to [WithWindow]. Pass it to [New].
 //
 // Default: nil (disabled; [WithWindow] is used).
 func WithWindowFunc(f func(*moon.Context) (int, error)) Option {
@@ -216,14 +204,62 @@ func WithWindowFunc(f func(*moon.Context) (int, error)) Option {
 	}
 }
 
-// WithAlgorithm sets the [Algorithm] deciding whether a request is allowed. It
-// panics if s is nil. Pass it to [New].
+// WithCapacity sets the maximum number of tokens held by the token bucket when
+// [WithAlgorithm] selects [AlgorithmTokenBucket]. It panics on a negative
+// capacity. Pass it to [New].
 //
-// Default: [NewSlidingCounterAlgorithm].
-func WithAlgorithm(s Algorithm) Option {
-	moon.Assert(s != nil, "algorithm cannot be nil")
+// Default: 60.
+func WithCapacity(f float64) Option {
+	moon.Assert(f >= 0)
 	return func(opts *options) {
-		opts.algorithm = s
+		opts.capacity = f
+	}
+}
+
+// WithCapacityFunc sets a function deriving the token bucket capacity per
+// request, overriding [WithCapacity]. An error fails the request with
+// [moon.ErrInternalServerError]; a negative result logs a warning and falls
+// back to [WithCapacity]. Pass it to [New].
+//
+// Default: nil (disabled; [WithCapacity] is used).
+func WithCapacityFunc(f func(*moon.Context) (float64, error)) Option {
+	return func(opts *options) {
+		opts.capacityFunc = f
+	}
+}
+
+// WithRefillRate sets the number of tokens added to the token bucket per
+// second when [WithAlgorithm] selects [AlgorithmTokenBucket]. A zero rate
+// never refills the bucket. It panics on a negative rate. Pass it to [New].
+//
+// Default: 1.
+func WithRefillRate(f float64) Option {
+	moon.Assert(f >= 0)
+	return func(opts *options) {
+		opts.refillRate = f
+	}
+}
+
+// WithRefillRateFunc sets a function deriving the token bucket refill rate per
+// request, overriding [WithRefillRate]. An error fails the request with
+// [moon.ErrInternalServerError]; a negative result logs a warning and falls
+// back to [WithRefillRate]. Pass it to [New].
+//
+// Default: nil (disabled; [WithRefillRate] is used).
+func WithRefillRateFunc(f func(*moon.Context) (float64, error)) Option {
+	return func(opts *options) {
+		opts.refillRateFunc = f
+	}
+}
+
+// WithAlgorithm sets the algorithm deciding whether a request is allowed. It
+// panics on an invalid algorithm. Pass it to [New].
+//
+// Default: [AlgorithmSlidingWindowCounter].
+func WithAlgorithm(a Algorithm) Option {
+	moon.Assert(a.isValid(), "invalid algorithm")
+	return func(opts *options) {
+		opts.algorithm = a
 	}
 }
 
@@ -248,4 +284,90 @@ func WithResponseHeaders(b bool) Option {
 	return func(opts *options) {
 		opts.sendHeaders = b
 	}
+}
+
+func checkRateLimit(ctx *moon.Context, key string, options options) (result, error) {
+	if options.algorithm == AlgorithmTokenBucket {
+		capacity, refillRate, err := getCapacityAndRefillRate(ctx, options)
+		if err != nil {
+			return result{}, err
+		}
+		return checkTokenBucket(ctx, key, capacity, refillRate, options.storage)
+	}
+
+	limit, window, err := getLimitAndWindow(ctx, options)
+	if err != nil {
+		return result{}, err
+	}
+
+	switch options.algorithm {
+	case AlgorithmFixedWindow:
+		return checkFixedWindow(ctx, key, limit, window, options.storage)
+	case AlgorithmSlidingWindowLog:
+		return checkSlidingWindowLog(ctx, key, limit, window, options.storage)
+	case AlgorithmSlidingWindowCounter:
+		return checkSlidingWindowCounter(ctx, key, limit, window, options.storage)
+	}
+
+	return result{}, fmt.Errorf("unsupported algorithm: %d", options.algorithm)
+}
+
+func getLimitAndWindow(ctx *moon.Context, options options) (int, int, error) {
+	limit := options.limit
+	if options.limitFunc != nil {
+		derived, err := options.limitFunc(ctx)
+		if err != nil {
+			return 0, 0, err
+		}
+		if derived < 0 {
+			ctx.GetAppLogger().Warn("derived rate limit is negative, using default", "limit", derived, "default", options.limit)
+		} else {
+			limit = derived
+		}
+	}
+
+	window := options.window
+	if options.windowFunc != nil {
+		derived, err := options.windowFunc(ctx)
+		if err != nil {
+			return 0, 0, err
+		}
+		if derived <= 0 {
+			ctx.GetAppLogger().Warn("derived rate limit window is non-positive, using default", "window", derived, "default", options.window)
+		} else {
+			window = derived
+		}
+	}
+
+	return limit, window, nil
+}
+
+func getCapacityAndRefillRate(ctx *moon.Context, options options) (float64, float64, error) {
+	capacity := options.capacity
+	if options.capacityFunc != nil {
+		derived, err := options.capacityFunc(ctx)
+		if err != nil {
+			return 0, 0, err
+		}
+		if derived < 0 {
+			ctx.GetAppLogger().Warn("derived token bucket capacity is negative, using default", "capacity", derived, "default", options.capacity)
+		} else {
+			capacity = derived
+		}
+	}
+
+	refillRate := options.refillRate
+	if options.refillRateFunc != nil {
+		derived, err := options.refillRateFunc(ctx)
+		if err != nil {
+			return 0, 0, err
+		}
+		if derived < 0 {
+			ctx.GetAppLogger().Warn("derived token bucket refill rate is negative, using default", "refill_rate", derived, "default", options.refillRate)
+		} else {
+			refillRate = derived
+		}
+	}
+
+	return capacity, refillRate, nil
 }

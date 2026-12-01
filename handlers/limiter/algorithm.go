@@ -3,51 +3,69 @@ package limiter
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"time"
 )
 
-// Result describes the outcome of a rate limit check.
-type Result struct {
-	// Allowed reports whether the request may proceed.
-	Allowed bool
+// Algorithm identifies the rate limiting algorithm used by [New]. Select one
+// with [WithAlgorithm].
+type Algorithm int8
 
-	// Limit is the maximum number of requests permitted in the current window.
-	Limit int
+const (
+	// AlgorithmFixedWindow counts requests in fixed windows and resets the
+	// count at each window boundary.
+	AlgorithmFixedWindow Algorithm = iota
 
-	// Remaining is the number of requests left in the current window.
+	// AlgorithmSlidingWindowLog logs request timestamps and allows a request
+	// when fewer than the limit fall within the window.
+	AlgorithmSlidingWindowLog
+
+	// AlgorithmSlidingWindowCounter weights the previous window's count by how
+	// much it overlaps the current window. It is the default.
+	AlgorithmSlidingWindowCounter
+
+	// AlgorithmTokenBucket refills a token bucket at a fixed rate and allows a
+	// request when at least one token is available. The bucket is configured
+	// with [WithCapacity] and [WithRefillRate].
+	AlgorithmTokenBucket
+)
+
+func (me Algorithm) isValid() bool {
+	switch me {
+	case AlgorithmFixedWindow,
+		AlgorithmSlidingWindowLog, AlgorithmSlidingWindowCounter,
+		AlgorithmTokenBucket:
+		return true
+	}
+	return false
+}
+
+// result describes the outcome of a rate limit check.
+type result struct {
+	// allowed reports whether the request may proceed.
+	allowed bool
+
+	// limit is the maximum number of requests permitted in the current window,
+	// or the capacity of the token bucket.
+	limit int
+
+	// remaining is the number of requests or tokens left.
 	// It is zero when the request is denied.
-	Remaining int
+	remaining int
 
-	// Reset is the Unix timestamp in nanoseconds when the current window ends.
-	Reset int64
+	// reset is the Unix timestamp in nanoseconds when the current window ends,
+	// or when the token bucket is full again. It is zero when a token bucket
+	// never refills.
+	reset int64
 
-	// RetryAfter is the number of seconds to wait before retrying.
-	// It is zero when the request is allowed.
-	RetryAfter int
+	// retryAfter is the number of seconds to wait before retrying.
+	// It is zero when the request is allowed or when no token can become
+	// available.
+	retryAfter int
 }
 
-// Algorithm decides whether a request identified by key may proceed within a
-// window of the given number of seconds. Implementations use storage to keep
-// their state and must be safe for concurrent use when storage is.
-type Algorithm interface {
-	// Check evaluates the request against key and reports whether it is allowed.
-	// limit is the maximum number of requests permitted in window seconds.
-	// Check must return a Result even when the request is denied; the error is
-	// reserved for storage or internal failures.
-	Check(ctx context.Context, key string, limit int, window int, storage Storage) (Result, error)
-}
-
-// NewFixedWindowAlgorithm returns an [Algorithm] that resets the count at the
-// start of every window seconds.
-func NewFixedWindowAlgorithm() Algorithm {
-	return &fixedWindowAlgorithm{}
-}
-
-type fixedWindowAlgorithm struct{}
-
-// Check implements [Algorithm].
-func (me *fixedWindowAlgorithm) Check(ctx context.Context, key string, limit int, window int, storage Storage) (Result, error) {
+func checkFixedWindow(ctx context.Context, key string, limit int, window int, storage Storage) (result, error) {
 	now := time.Now()
 	unix := now.Unix()
 	windowId := unix / int64(window)
@@ -57,24 +75,24 @@ func (me *fixedWindowAlgorithm) Check(ctx context.Context, key string, limit int
 
 	count, err := storage.Increment(ctx, fixedWindowKey(key, windowId), ttl)
 	if err != nil {
-		return Result{}, fmt.Errorf("failed to increment count: %w", err)
+		return result{}, fmt.Errorf("failed to increment count: %w", err)
 	}
 
 	if count > limit {
-		return Result{
-			Allowed:    false,
-			Limit:      limit,
-			Remaining:  0,
-			Reset:      reset,
-			RetryAfter: retryAfter,
+		return result{
+			allowed:    false,
+			limit:      limit,
+			remaining:  0,
+			reset:      reset,
+			retryAfter: retryAfter,
 		}, nil
 	}
 
-	return Result{
-		Allowed:   true,
-		Limit:     limit,
-		Remaining: limit - count,
-		Reset:     reset,
+	return result{
+		allowed:   true,
+		limit:     limit,
+		remaining: limit - count,
+		reset:     reset,
 	}, nil
 }
 
@@ -82,16 +100,39 @@ func fixedWindowKey(key string, windowId int64) string {
 	return fmt.Sprintf("limiter:fixed_window:%s:%d", key, windowId)
 }
 
-// NewSlidingCounterAlgorithm returns an [Algorithm] that weights the previous
-// window's count by how much of it still overlaps the current window.
-func NewSlidingCounterAlgorithm() Algorithm {
-	return &slidingCounterAlgorithm{}
+func checkSlidingWindowLog(ctx context.Context, key string, limit int, window int, storage Storage) (result, error) {
+	now := time.Now()
+	windowDuration := time.Duration(window) * time.Second
+	reset := now.Add(windowDuration).UnixNano()
+
+	count, ok, err := storage.CountAndLogTimestamp(ctx, slidingLogKey(key), limit, windowDuration)
+	if err != nil {
+		return result{}, fmt.Errorf("failed to count and log timestamp: %w", err)
+	}
+
+	if !ok {
+		return result{
+			allowed:    false,
+			limit:      limit,
+			remaining:  0,
+			reset:      reset,
+			retryAfter: window,
+		}, nil
+	}
+
+	return result{
+		allowed:   true,
+		limit:     limit,
+		remaining: limit - count,
+		reset:     reset,
+	}, nil
 }
 
-type slidingCounterAlgorithm struct{}
+func slidingLogKey(key string) string {
+	return fmt.Sprintf("limiter:sliding_log:%s", key)
+}
 
-// Check implements [Algorithm].
-func (me *slidingCounterAlgorithm) Check(ctx context.Context, key string, limit int, window int, storage Storage) (Result, error) {
+func checkSlidingWindowCounter(ctx context.Context, key string, limit int, window int, storage Storage) (result, error) {
 	now := time.Now()
 	nowUnix := now.Unix()
 	currentWindowId := nowUnix / int64(window)
@@ -102,55 +143,55 @@ func (me *slidingCounterAlgorithm) Check(ctx context.Context, key string, limit 
 
 	currentWindowCount, err := storage.Increment(ctx, slidingCounterKey(key, currentWindowId), ttl)
 	if err != nil {
-		return Result{}, fmt.Errorf("failed to increment count: %w", err)
+		return result{}, fmt.Errorf("failed to increment count: %w", err)
 	}
 
 	if currentWindowCount > limit {
-		return Result{
-			Allowed:    false,
-			Limit:      limit,
-			Remaining:  0,
-			Reset:      reset,
-			RetryAfter: retryAfter,
+		return result{
+			allowed:    false,
+			limit:      limit,
+			remaining:  0,
+			reset:      reset,
+			retryAfter: retryAfter,
 		}, nil
 	}
 
 	value, err := storage.Get(ctx, slidingCounterKey(key, currentWindowId-1))
 	if err != nil {
-		return Result{}, fmt.Errorf("failed to get previous window count: %w", err)
+		return result{}, fmt.Errorf("failed to get previous window count: %w", err)
 	}
 	if value == nil {
 		// allowed; previous window is empty
-		return Result{
-			Allowed:   true,
-			Limit:     limit,
-			Remaining: limit - currentWindowCount,
-			Reset:     reset,
+		return result{
+			allowed:   true,
+			limit:     limit,
+			remaining: limit - currentWindowCount,
+			reset:     reset,
 		}, nil
 	}
 
 	previousWindowCount, err := strconv.Atoi(string(value))
 	if err != nil {
-		return Result{}, fmt.Errorf("failed to parse int value: %w", err)
+		return result{}, fmt.Errorf("failed to parse int value: %w", err)
 	}
 
 	weightedCount := previousWindowCount*(window-elapsedInCurrentWindow)/window + currentWindowCount
 
 	if weightedCount > limit {
-		return Result{
-			Allowed:    false,
-			Limit:      limit,
-			Remaining:  0,
-			Reset:      reset,
-			RetryAfter: retryAfter,
+		return result{
+			allowed:    false,
+			limit:      limit,
+			remaining:  0,
+			reset:      reset,
+			retryAfter: retryAfter,
 		}, nil
 	}
 
-	return Result{
-		Allowed:   true,
-		Limit:     limit,
-		Remaining: limit - weightedCount,
-		Reset:     reset,
+	return result{
+		allowed:   true,
+		limit:     limit,
+		remaining: limit - weightedCount,
+		reset:     reset,
 	}, nil
 }
 
@@ -158,45 +199,45 @@ func slidingCounterKey(key string, windowId int64) string {
 	return fmt.Sprintf("limiter:sliding_counter:%s:%d", key, windowId)
 }
 
-// NewSlidingLogAlgorithm returns an [Algorithm] that keeps a timestamp log and
-// allows a request when fewer than limit timestamps fall within the window.
-func NewSlidingLogAlgorithm() Algorithm {
-	return &slidingLogAlgorithm{}
-}
-
-type slidingLogAlgorithm struct{}
-
-// Check implements [Algorithm].
-func (me *slidingLogAlgorithm) Check(ctx context.Context, key string, limit int, window int, storage Storage) (Result, error) {
+func checkTokenBucket(ctx context.Context, key string, capacity float64, refillRate float64, storage Storage) (result, error) {
 	now := time.Now()
-	windowDuration := time.Duration(window) * time.Second
-	reset := now.Add(windowDuration).UnixNano()
-
-	count, ok, err := storage.CountAndLogTimestamp(ctx, slidingLogKey(key), limit, windowDuration)
+	tokens, allowed, err := storage.TakeToken(ctx, tokenBucketKey(key), capacity, refillRate)
 	if err != nil {
-		return Result{}, fmt.Errorf("failed to count and log timestamp: %w", err)
+		return result{}, fmt.Errorf("failed to take token: %w", err)
 	}
 
-	if !ok {
-		return Result{
-			Allowed:    false,
-			Limit:      limit,
-			Remaining:  0,
-			Reset:      reset,
-			RetryAfter: window,
+	// Seconds until the bucket is full again. With a zero refill rate it never
+	// refills, so reset stays zero.
+	var reset int64
+	if refillRate > 0 {
+		reset = now.Add(time.Duration((capacity - tokens) / refillRate * float64(time.Second))).UnixNano()
+	}
+
+	if allowed {
+		return result{
+			allowed:   allowed,
+			limit:     int(capacity),
+			remaining: int(tokens),
+			reset:     reset,
 		}, nil
 	}
 
-	return Result{
-		Allowed:   true,
-		Limit:     limit,
-		Remaining: limit - count,
-		Reset:     reset,
+	// Seconds until at least one token is available. A zero refill rate or a
+	// capacity below one means no token will ever become available.
+	retryAfter := 0
+	if refillRate > 0 && capacity >= 1 {
+		retryAfter = int(math.Ceil((1 - tokens) / refillRate))
+	}
+
+	return result{
+		allowed:    false,
+		limit:      int(capacity),
+		remaining:  0,
+		reset:      reset,
+		retryAfter: retryAfter,
 	}, nil
 }
 
-func slidingLogKey(key string) string {
-	return fmt.Sprintf("limiter:sliding_log:%s", key)
+func tokenBucketKey(key string) string {
+	return fmt.Sprintf("limiter:token_bucket:%s", key)
 }
-
-// TODO: add token bucket algorithm

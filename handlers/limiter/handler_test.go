@@ -1,60 +1,31 @@
 package limiter
 
 import (
-	"context"
+	"bytes"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"testing"
-	"time"
 
 	"github.com/assaidy/moon"
 	"github.com/stretchr/testify/require"
 )
 
-type stubAlgorithm struct {
-	result *Result
-	err    error
-
-	calls   int
-	keys    []string
-	limits  []int
-	windows []int
-	storage Storage
-}
-
-func (me *stubAlgorithm) Check(_ context.Context, key string, limit, window int, storage Storage) (Result, error) {
-	me.calls++
-	me.keys = append(me.keys, key)
-	me.limits = append(me.limits, limit)
-	me.windows = append(me.windows, window)
-	me.storage = storage
-
-	if me.err != nil {
-		return Result{}, me.err
-	}
-	if me.result != nil {
-		return *me.result, nil
-	}
-
-	return Result{
-		Allowed:   true,
-		Limit:     limit,
-		Remaining: limit - 1,
-		Reset:     time.Now().UnixNano() + int64(window)*int64(time.Second),
-	}, nil
-}
-
-func newTestApp(handler moon.Handler) (*moon.App, *int) {
+func newTestAppWithAppOptions(handler moon.Handler, appOpts ...moon.AppOption) (*moon.App, *int) {
 	calls := new(int)
-	app := moon.New()
+	app := moon.New(appOpts...)
 	app.UseAll(handler)
 	app.Map(http.MethodGet, "/resource", func(ctx *moon.Context) error {
 		*calls = *calls + 1
 		return ctx.Write(http.StatusOK, "ok")
 	})
 	return app, calls
+}
+
+func newTestApp(handler moon.Handler) (*moon.App, *int) {
+	return newTestAppWithAppOptions(handler)
 }
 
 func doRequest(app *moon.App, remote string, headers map[string]string) *http.Response {
@@ -77,33 +48,20 @@ func resetHeader(t *testing.T, response *http.Response) int64 {
 }
 
 func TestNewDefaults(t *testing.T) {
-	now := time.Now()
-	reset := (now.Unix()/60 + 1) * 60 * int64(time.Second)
 	storage := &stubStorage{}
-	algorithm := &stubAlgorithm{
-		result: &Result{
-			Allowed:   true,
-			Limit:     5,
-			Remaining: 4,
-			Reset:     reset,
-		},
-	}
+	app, calls := newTestApp(New(WithStorage(storage)))
 
-	app, calls := newTestApp(New(WithStorage(storage), WithAlgorithm(algorithm)))
 	response := doRequest(app, "192.0.2.1:1234", nil)
 
 	require.Equal(t, http.StatusOK, response.StatusCode)
 	require.Equal(t, 1, *calls)
-	require.Equal(t, 1, algorithm.calls)
-	require.Equal(t, "192.0.2.1", algorithm.keys[0])
-	require.Equal(t, 5, algorithm.limits[0])
-	require.Equal(t, 60, algorithm.windows[0])
-	require.Same(t, storage, algorithm.storage)
-
 	require.Equal(t, "5", response.Header.Get("X-RateLimit-Limit"))
 	require.Equal(t, "4", response.Header.Get("X-RateLimit-Remaining"))
-	require.Equal(t, strconv.FormatInt(reset, 10), response.Header.Get("X-RateLimit-Reset"))
 	require.Empty(t, response.Header.Get("Retry-After"))
+	assertReset(t, resetHeader(t, response), 60)
+
+	require.Len(t, storage.keys, 1)
+	require.Contains(t, storage.keys[0], "192.0.2.1")
 }
 
 func TestHandleEnforcesLimit(t *testing.T) {
@@ -139,8 +97,12 @@ func TestHandleEnforcesLimit(t *testing.T) {
 }
 
 func TestDefaultKeyGenerator(t *testing.T) {
-	algorithm := &stubAlgorithm{}
-	app, _ := newTestApp(New(WithStorage(&stubStorage{}), WithAlgorithm(algorithm)))
+	storage := &stubStorage{}
+	app, _ := newTestApp(New(
+		WithStorage(storage),
+		WithAlgorithm(AlgorithmTokenBucket),
+		WithCapacity(10),
+	))
 
 	doRequest(app, "192.0.2.1:1111", nil)
 	doRequest(app, "192.0.2.1:2222", nil)
@@ -149,19 +111,20 @@ func TestDefaultKeyGenerator(t *testing.T) {
 	doRequest(app, "[2001:db8::1]:443", nil)
 
 	require.Equal(t, []string{
-		"192.0.2.1",
-		"192.0.2.1",
-		"192.0.2.2",
-		"203.0.113.7",
-		"2001:db8::1",
-	}, algorithm.keys)
+		"limiter:token_bucket:192.0.2.1",
+		"limiter:token_bucket:192.0.2.1",
+		"limiter:token_bucket:192.0.2.2",
+		"limiter:token_bucket:203.0.113.7",
+		"limiter:token_bucket:2001:db8::1",
+	}, storage.takeTokenKeys)
 }
 
 func TestCustomKeyGenerator(t *testing.T) {
-	algorithm := &stubAlgorithm{}
+	storage := &stubStorage{}
 	handler := New(
-		WithStorage(&stubStorage{}),
-		WithAlgorithm(algorithm),
+		WithStorage(storage),
+		WithAlgorithm(AlgorithmTokenBucket),
+		WithCapacity(10),
 		WithKeyGenerator(func(ctx *moon.Context) (string, error) {
 			return ctx.GetHeader("X-Key"), nil
 		}),
@@ -171,14 +134,16 @@ func TestCustomKeyGenerator(t *testing.T) {
 	doRequest(app, "", map[string]string{"X-Key": "alpha"})
 	doRequest(app, "", map[string]string{"X-Key": "beta"})
 
-	require.Equal(t, []string{"alpha", "beta"}, algorithm.keys)
+	require.Equal(t, []string{
+		"limiter:token_bucket:alpha",
+		"limiter:token_bucket:beta",
+	}, storage.takeTokenKeys)
 }
 
 func TestKeyGeneratorError(t *testing.T) {
-	algorithm := &stubAlgorithm{}
+	storage := &stubStorage{}
 	handler := New(
-		WithStorage(&stubStorage{}),
-		WithAlgorithm(algorithm),
+		WithStorage(storage),
 		WithKeyGenerator(func(*moon.Context) (string, error) {
 			return "", errors.New("key generator failed")
 		}),
@@ -189,8 +154,9 @@ func TestKeyGeneratorError(t *testing.T) {
 
 	require.Equal(t, http.StatusInternalServerError, response.StatusCode)
 	require.Zero(t, *calls)
-	require.Zero(t, algorithm.calls)
 	require.Empty(t, response.Header.Get("X-RateLimit-Limit"))
+	require.Empty(t, storage.keys)
+	require.Empty(t, storage.takeTokenKeys)
 }
 
 func TestLimitAndWindowOptions(t *testing.T) {
@@ -226,10 +192,9 @@ func TestLimitAndWindowOptions(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			algorithm := &stubAlgorithm{}
 			options := append([]Option{
-				WithStorage(&stubStorage{}),
-				WithAlgorithm(algorithm),
+				WithStorage(newTestStorage(t)),
+				WithAlgorithm(AlgorithmFixedWindow),
 			}, testCase.options...)
 
 			app, calls := newTestApp(New(options...))
@@ -237,9 +202,8 @@ func TestLimitAndWindowOptions(t *testing.T) {
 
 			require.Equal(t, http.StatusOK, response.StatusCode)
 			require.Equal(t, 1, *calls)
-			require.Equal(t, 1, algorithm.calls)
-			require.Equal(t, testCase.wantLimit, algorithm.limits[0])
-			require.Equal(t, testCase.wantWindow, algorithm.windows[0])
+			require.Equal(t, strconv.Itoa(testCase.wantLimit), response.Header.Get("X-RateLimit-Limit"))
+			assertReset(t, resetHeader(t, response), testCase.wantWindow)
 		})
 	}
 }
@@ -256,37 +220,18 @@ func TestLimitAndWindowFuncErrors(t *testing.T) {
 			})},
 		},
 		{
-			name: "negative limit",
-			options: []Option{WithLimitFunc(func(*moon.Context) (int, error) {
-				return -1, nil
-			})},
-		},
-		{
 			name: "window func error",
 			options: []Option{WithWindowFunc(func(*moon.Context) (int, error) {
 				return 0, errors.New("window failed")
-			})},
-		},
-		{
-			name: "zero window",
-			options: []Option{WithWindowFunc(func(*moon.Context) (int, error) {
-				return 0, nil
-			})},
-		},
-		{
-			name: "negative window",
-			options: []Option{WithWindowFunc(func(*moon.Context) (int, error) {
-				return -1, nil
 			})},
 		},
 	}
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			algorithm := &stubAlgorithm{}
 			options := append([]Option{
 				WithStorage(&stubStorage{}),
-				WithAlgorithm(algorithm),
+				WithAlgorithm(AlgorithmFixedWindow),
 			}, testCase.options...)
 
 			app, calls := newTestApp(New(options...))
@@ -294,18 +239,39 @@ func TestLimitAndWindowFuncErrors(t *testing.T) {
 
 			require.Equal(t, http.StatusInternalServerError, response.StatusCode)
 			require.Zero(t, *calls)
-			require.Zero(t, algorithm.calls)
 			require.Empty(t, response.Header.Get("X-RateLimit-Limit"))
 		})
 	}
 }
 
+func TestLimitAndWindowFuncFallbacks(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, nil))
+
+	handler := New(
+		WithStorage(newTestStorage(t)),
+		WithAlgorithm(AlgorithmFixedWindow),
+		WithLimitFunc(func(*moon.Context) (int, error) { return -1, nil }),
+		WithWindowFunc(func(*moon.Context) (int, error) { return 0, nil }),
+	)
+	app, calls := newTestAppWithAppOptions(handler, moon.WithLogger(logger))
+
+	response := doRequest(app, "", nil)
+
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	require.Equal(t, 1, *calls)
+	require.Equal(t, "5", response.Header.Get("X-RateLimit-Limit"))
+	assertReset(t, resetHeader(t, response), 60)
+	require.Contains(t, buf.String(), "derived rate limit is negative")
+	require.Contains(t, buf.String(), "derived rate limit window is non-positive")
+}
+
 func TestHandleSkip(t *testing.T) {
 	t.Run("skip bypasses the limiter", func(t *testing.T) {
-		algorithm := &stubAlgorithm{}
+		storage := &stubStorage{}
 		handler := New(
-			WithStorage(&stubStorage{}),
-			WithAlgorithm(algorithm),
+			WithStorage(storage),
+			WithAlgorithm(AlgorithmFixedWindow),
 			WithSkip(func(*moon.Context) bool { return true }),
 		)
 		app, calls := newTestApp(handler)
@@ -314,17 +280,17 @@ func TestHandleSkip(t *testing.T) {
 
 		require.Equal(t, http.StatusOK, response.StatusCode)
 		require.Equal(t, 1, *calls)
-		require.Zero(t, algorithm.calls)
+		require.Empty(t, storage.keys)
 		require.Empty(t, response.Header.Get("X-RateLimit-Limit"))
 		require.Empty(t, response.Header.Get("X-RateLimit-Remaining"))
 		require.Empty(t, response.Header.Get("X-RateLimit-Reset"))
 	})
 
 	t.Run("skip false still enforces the limiter", func(t *testing.T) {
-		algorithm := &stubAlgorithm{}
+		storage := &stubStorage{}
 		handler := New(
-			WithStorage(&stubStorage{}),
-			WithAlgorithm(algorithm),
+			WithStorage(storage),
+			WithAlgorithm(AlgorithmFixedWindow),
 			WithSkip(func(*moon.Context) bool { return false }),
 		)
 		app, calls := newTestApp(handler)
@@ -333,16 +299,16 @@ func TestHandleSkip(t *testing.T) {
 
 		require.Equal(t, http.StatusOK, response.StatusCode)
 		require.Equal(t, 1, *calls)
-		require.Equal(t, 1, algorithm.calls)
+		require.Len(t, storage.keys, 1)
 		require.NotEmpty(t, response.Header.Get("X-RateLimit-Limit"))
 	})
 }
 
 func TestResponseHeadersDisabled(t *testing.T) {
-	algorithm := &stubAlgorithm{}
+	storage := &stubStorage{}
 	handler := New(
-		WithStorage(&stubStorage{}),
-		WithAlgorithm(algorithm),
+		WithStorage(storage),
+		WithAlgorithm(AlgorithmFixedWindow),
 		WithResponseHeaders(false),
 	)
 	app, calls := newTestApp(handler)
@@ -351,7 +317,7 @@ func TestResponseHeadersDisabled(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, response.StatusCode)
 	require.Equal(t, 1, *calls)
-	require.Equal(t, 1, algorithm.calls)
+	require.Len(t, storage.keys, 1)
 	require.Empty(t, response.Header.Get("X-RateLimit-Limit"))
 	require.Empty(t, response.Header.Get("X-RateLimit-Remaining"))
 	require.Empty(t, response.Header.Get("X-RateLimit-Reset"))
@@ -359,31 +325,38 @@ func TestResponseHeadersDisabled(t *testing.T) {
 }
 
 func TestDeniedResponse(t *testing.T) {
-	const reset = int64(1_800_000_000_000_000_000)
-	algorithm := &stubAlgorithm{
-		result: &Result{
-			Allowed:    false,
-			Limit:      2,
-			Remaining:  0,
-			Reset:      reset,
-			RetryAfter: 30,
-		},
-	}
-	app, calls := newTestApp(New(WithStorage(&stubStorage{}), WithAlgorithm(algorithm)))
+	const (
+		limit  = 1
+		window = 60
+	)
+
+	storage := newTestStorage(t)
+	app, calls := newTestApp(New(
+		WithStorage(storage),
+		WithAlgorithm(AlgorithmFixedWindow),
+		WithLimit(limit),
+		WithWindow(window),
+	))
+
+	first := doRequest(app, "", nil)
+	require.Equal(t, http.StatusOK, first.StatusCode)
 
 	response := doRequest(app, "", nil)
 
 	require.Equal(t, http.StatusTooManyRequests, response.StatusCode)
-	require.Zero(t, *calls)
-	require.Equal(t, "2", response.Header.Get("X-RateLimit-Limit"))
+	require.Equal(t, limit, *calls)
+	require.Equal(t, strconv.Itoa(limit), response.Header.Get("X-RateLimit-Limit"))
 	require.Equal(t, "0", response.Header.Get("X-RateLimit-Remaining"))
-	require.Equal(t, strconv.FormatInt(reset, 10), response.Header.Get("X-RateLimit-Reset"))
-	require.Equal(t, "30", response.Header.Get("Retry-After"))
+	assertReset(t, resetHeader(t, response), window)
+	require.NotEmpty(t, response.Header.Get("Retry-After"))
 }
 
-func TestAlgorithmError(t *testing.T) {
-	algorithm := &stubAlgorithm{err: errors.New("algorithm failed")}
-	app, calls := newTestApp(New(WithStorage(&stubStorage{}), WithAlgorithm(algorithm)))
+func TestStorageError(t *testing.T) {
+	storage := &stubStorage{incrementErr: errors.New("storage failed")}
+	app, calls := newTestApp(New(
+		WithStorage(storage),
+		WithAlgorithm(AlgorithmFixedWindow),
+	))
 
 	response := doRequest(app, "", nil)
 
@@ -392,9 +365,12 @@ func TestAlgorithmError(t *testing.T) {
 	require.Empty(t, response.Header.Get("X-RateLimit-Limit"))
 }
 
-func TestStorageError(t *testing.T) {
-	storage := &stubStorage{incrementErr: errors.New("storage failed")}
-	app, calls := newTestApp(New(WithStorage(storage)))
+func TestTokenBucketStorageError(t *testing.T) {
+	storage := &stubStorage{takeTokenErr: errors.New("storage failed")}
+	app, calls := newTestApp(New(
+		WithStorage(storage),
+		WithAlgorithm(AlgorithmTokenBucket),
+	))
 
 	response := doRequest(app, "", nil)
 
@@ -404,7 +380,7 @@ func TestStorageError(t *testing.T) {
 }
 
 func TestDownstreamError(t *testing.T) {
-	handler := New(WithStorage(&stubStorage{}), WithAlgorithm(&stubAlgorithm{}))
+	handler := New(WithStorage(&stubStorage{}), WithAlgorithm(AlgorithmFixedWindow))
 	app := moon.New()
 	app.UseAll(handler)
 	app.Map(http.MethodGet, "/resource", func(*moon.Context) error {
@@ -417,16 +393,181 @@ func TestDownstreamError(t *testing.T) {
 	require.NotEmpty(t, response.Header.Get("X-RateLimit-Limit"))
 }
 
+func TestTokenBucketOptions(t *testing.T) {
+	storage := newTestStorage(t)
+	app, calls := newTestApp(New(
+		WithStorage(storage),
+		WithAlgorithm(AlgorithmTokenBucket),
+		WithCapacity(2),
+		WithRefillRate(0),
+	))
+
+	for wantRemaining := 1; wantRemaining >= 0; wantRemaining-- {
+		response := doRequest(app, "", nil)
+		require.Equal(t, http.StatusOK, response.StatusCode)
+		require.Equal(t, "2", response.Header.Get("X-RateLimit-Limit"))
+		require.Equal(t, strconv.Itoa(wantRemaining), response.Header.Get("X-RateLimit-Remaining"))
+	}
+	require.Equal(t, 2, *calls)
+
+	response := doRequest(app, "", nil)
+	require.Equal(t, http.StatusTooManyRequests, response.StatusCode)
+	require.Equal(t, 2, *calls)
+	require.Equal(t, "0", response.Header.Get("X-RateLimit-Remaining"))
+	require.Equal(t, "0", response.Header.Get("X-RateLimit-Reset"))
+	require.Equal(t, "0", response.Header.Get("Retry-After"))
+}
+
+func TestTokenBucketDefaults(t *testing.T) {
+	app, calls := newTestApp(New(
+		WithStorage(newTestStorage(t)),
+		WithAlgorithm(AlgorithmTokenBucket),
+	))
+
+	for range 60 {
+		response := doRequest(app, "", nil)
+		require.Equal(t, http.StatusOK, response.StatusCode)
+	}
+	require.Equal(t, 60, *calls)
+
+	response := doRequest(app, "", nil)
+	require.Equal(t, http.StatusTooManyRequests, response.StatusCode)
+	require.Equal(t, 60, *calls)
+	require.Equal(t, "60", response.Header.Get("X-RateLimit-Limit"))
+	require.Equal(t, "0", response.Header.Get("X-RateLimit-Remaining"))
+	require.NotEmpty(t, response.Header.Get("Retry-After"))
+}
+
+func TestCapacityAndRefillRateFuncs(t *testing.T) {
+	t.Run("funcs override static options", func(t *testing.T) {
+		app, _ := newTestApp(New(
+			WithStorage(newTestStorage(t)),
+			WithAlgorithm(AlgorithmTokenBucket),
+			WithCapacity(99),
+			WithRefillRate(99),
+			WithCapacityFunc(func(*moon.Context) (float64, error) { return 1, nil }),
+			WithRefillRateFunc(func(*moon.Context) (float64, error) { return 0, nil }),
+		))
+
+		first := doRequest(app, "", nil)
+		require.Equal(t, http.StatusOK, first.StatusCode)
+		require.Equal(t, "1", first.Header.Get("X-RateLimit-Limit"))
+		require.Equal(t, "0", first.Header.Get("X-RateLimit-Remaining"))
+
+		second := doRequest(app, "", nil)
+		require.Equal(t, http.StatusTooManyRequests, second.StatusCode)
+		require.Equal(t, "1", second.Header.Get("X-RateLimit-Limit"))
+		require.Equal(t, "0", second.Header.Get("X-RateLimit-Remaining"))
+	})
+
+	t.Run("errors return internal error", func(t *testing.T) {
+		testCases := []struct {
+			name    string
+			options []Option
+		}{
+			{
+				name: "capacity func error",
+				options: []Option{WithCapacityFunc(func(*moon.Context) (float64, error) {
+					return 0, errors.New("capacity failed")
+				})},
+			},
+			{
+				name: "refill rate func error",
+				options: []Option{WithRefillRateFunc(func(*moon.Context) (float64, error) {
+					return 0, errors.New("refill failed")
+				})},
+			},
+		}
+
+		for _, testCase := range testCases {
+			t.Run(testCase.name, func(t *testing.T) {
+				options := append([]Option{
+					WithStorage(&stubStorage{}),
+					WithAlgorithm(AlgorithmTokenBucket),
+				}, testCase.options...)
+
+				app, calls := newTestApp(New(options...))
+				response := doRequest(app, "", nil)
+
+				require.Equal(t, http.StatusInternalServerError, response.StatusCode)
+				require.Zero(t, *calls)
+				require.Empty(t, response.Header.Get("X-RateLimit-Limit"))
+			})
+		}
+	})
+
+	t.Run("negative values fall back with warnings", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&buf, nil))
+
+		handler := New(
+			WithStorage(newTestStorage(t)),
+			WithAlgorithm(AlgorithmTokenBucket),
+			WithCapacity(2),
+			WithRefillRate(0),
+			WithCapacityFunc(func(*moon.Context) (float64, error) { return -1, nil }),
+			WithRefillRateFunc(func(*moon.Context) (float64, error) { return -1, nil }),
+		)
+		app, _ := newTestAppWithAppOptions(handler, moon.WithLogger(logger))
+
+		for wantRemaining := 1; wantRemaining >= 0; wantRemaining-- {
+			response := doRequest(app, "", nil)
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			require.Equal(t, "2", response.Header.Get("X-RateLimit-Limit"))
+			require.Equal(t, strconv.Itoa(wantRemaining), response.Header.Get("X-RateLimit-Remaining"))
+		}
+
+		response := doRequest(app, "", nil)
+		require.Equal(t, http.StatusTooManyRequests, response.StatusCode)
+		require.Contains(t, buf.String(), "derived token bucket capacity is negative")
+		require.Contains(t, buf.String(), "derived token bucket refill rate is negative")
+	})
+}
+
+func TestAlgorithmUsesOnlyItsParams(t *testing.T) {
+	t.Run("token bucket ignores limit and window funcs", func(t *testing.T) {
+		app, _ := newTestApp(New(
+			WithStorage(newTestStorage(t)),
+			WithAlgorithm(AlgorithmTokenBucket),
+			WithCapacity(1),
+			WithRefillRate(0),
+			WithLimitFunc(func(*moon.Context) (int, error) { panic("limit func called") }),
+			WithWindowFunc(func(*moon.Context) (int, error) { panic("window func called") }),
+		))
+
+		response := doRequest(app, "", nil)
+		require.Equal(t, http.StatusOK, response.StatusCode)
+	})
+
+	t.Run("window algorithms ignore bucket funcs", func(t *testing.T) {
+		app, _ := newTestApp(New(
+			WithStorage(newTestStorage(t)),
+			WithAlgorithm(AlgorithmFixedWindow),
+			WithCapacityFunc(func(*moon.Context) (float64, error) { panic("capacity func called") }),
+			WithRefillRateFunc(func(*moon.Context) (float64, error) { panic("refill func called") }),
+		))
+
+		response := doRequest(app, "", nil)
+		require.Equal(t, http.StatusOK, response.StatusCode)
+	})
+}
+
 func TestOptionValidation(t *testing.T) {
 	require.Panics(t, func() { WithKeyGenerator(nil) })
 	require.Panics(t, func() { WithLimit(-1) })
 	require.Panics(t, func() { WithWindow(0) })
 	require.Panics(t, func() { WithWindow(-1) })
 	require.Panics(t, func() { WithStorage(nil) })
+	require.Panics(t, func() { WithCapacity(-1) })
+	require.Panics(t, func() { WithRefillRate(-1) })
+	require.Panics(t, func() { WithAlgorithm(Algorithm(99)) })
 
 	require.NotPanics(t, func() { WithSkip(nil) })
 	require.NotPanics(t, func() { WithLimit(0) })
 	require.NotPanics(t, func() { WithLimitFunc(nil) })
 	require.NotPanics(t, func() { WithWindowFunc(nil) })
+	require.NotPanics(t, func() { WithCapacity(0) })
+	require.NotPanics(t, func() { WithRefillRate(0) })
+	require.NotPanics(t, func() { WithAlgorithm(AlgorithmTokenBucket) })
 	require.NotPanics(t, func() { WithResponseHeaders(false) })
 }

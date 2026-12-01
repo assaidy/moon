@@ -15,12 +15,15 @@ type stubStorage struct {
 	getErr         error
 	incrementErr   error
 	countAndLogErr error
-	closeErr       error
+	takeTokenErr   error
 
-	values map[string][]byte
-	logs   map[string][]time.Time
-	keys   []string
-	ttls   []time.Duration
+	values  map[string][]byte
+	logs    map[string][]time.Time
+	buckets map[string]tokenBucket
+
+	keys          []string
+	ttls          []time.Duration
+	takeTokenKeys []string
 }
 
 func (me *stubStorage) Set(_ context.Context, key string, value []byte, _ time.Duration) error {
@@ -98,8 +101,41 @@ func (me *stubStorage) CountAndLogTimestamp(_ context.Context, key string, max i
 	return len(filtered), true, nil
 }
 
-func (me *stubStorage) Close() error {
-	return me.closeErr
+func (me *stubStorage) TakeToken(_ context.Context, key string, capacity, refillRate float64) (float64, bool, error) {
+	if me.takeTokenErr != nil {
+		return 0, false, me.takeTokenErr
+	}
+
+	me.takeTokenKeys = append(me.takeTokenKeys, key)
+
+	if capacity < 0 || refillRate < 0 {
+		return 0, false, errors.New("capacity and refill rate cannot be negative")
+	}
+	if capacity < 1 {
+		return 0, false, nil
+	}
+
+	if me.buckets == nil {
+		me.buckets = make(map[string]tokenBucket)
+	}
+
+	now := time.Now()
+	bucket, ok := me.buckets[key]
+	if !ok {
+		bucket = tokenBucket{Tokens: capacity, LastRefill: now}
+	}
+
+	if elapsed := now.Sub(bucket.LastRefill).Seconds(); elapsed > 0 && refillRate > 0 {
+		bucket.Tokens = min(capacity, bucket.Tokens+elapsed*refillRate)
+	}
+	bucket.LastRefill = now
+
+	allowed := bucket.Tokens >= 1
+	if allowed {
+		bucket.Tokens--
+	}
+	me.buckets[key] = bucket
+	return bucket.Tokens, allowed, nil
 }
 
 func assertReset(t *testing.T, reset int64, window int) {
@@ -120,16 +156,15 @@ func TestFixedWindowAlgorithmAllowsUpToLimit(t *testing.T) {
 
 	ctx := context.Background()
 	storage := &stubStorage{}
-	algorithm := NewFixedWindowAlgorithm()
 
 	for wantRemaining := limit - 1; wantRemaining >= 0; wantRemaining-- {
-		result, err := algorithm.Check(ctx, "client", limit, window, storage)
+		result, err := checkFixedWindow(ctx, "client", limit, window, storage)
 		require.NoError(t, err)
-		require.True(t, result.Allowed)
-		require.Equal(t, limit, result.Limit)
-		require.Equal(t, wantRemaining, result.Remaining)
-		require.Zero(t, result.RetryAfter)
-		assertReset(t, result.Reset, window)
+		require.True(t, result.allowed)
+		require.Equal(t, limit, result.limit)
+		require.Equal(t, wantRemaining, result.remaining)
+		require.Zero(t, result.retryAfter)
+		assertReset(t, result.reset, window)
 	}
 }
 
@@ -141,33 +176,31 @@ func TestFixedWindowAlgorithmDeniesAfterLimit(t *testing.T) {
 
 	ctx := context.Background()
 	storage := &stubStorage{}
-	algorithm := NewFixedWindowAlgorithm()
 
 	for range limit {
-		result, err := algorithm.Check(ctx, "client", limit, window, storage)
+		result, err := checkFixedWindow(ctx, "client", limit, window, storage)
 		require.NoError(t, err)
-		require.True(t, result.Allowed)
+		require.True(t, result.allowed)
 	}
 
-	result, err := algorithm.Check(ctx, "client", limit, window, storage)
+	result, err := checkFixedWindow(ctx, "client", limit, window, storage)
 	require.NoError(t, err)
-	require.False(t, result.Allowed)
-	require.Equal(t, limit, result.Limit)
-	require.Zero(t, result.Remaining)
-	require.Greater(t, result.RetryAfter, 0)
-	require.LessOrEqual(t, result.RetryAfter, window)
-	assertReset(t, result.Reset, window)
+	require.False(t, result.allowed)
+	require.Equal(t, limit, result.limit)
+	require.Zero(t, result.remaining)
+	require.Greater(t, result.retryAfter, 0)
+	require.LessOrEqual(t, result.retryAfter, window)
+	assertReset(t, result.reset, window)
 }
 
 func TestFixedWindowAlgorithmZeroLimitDeniesFirstRequest(t *testing.T) {
 	ctx := context.Background()
 	storage := &stubStorage{}
-	algorithm := NewFixedWindowAlgorithm()
 
-	result, err := algorithm.Check(ctx, "client", 0, 60, storage)
+	result, err := checkFixedWindow(ctx, "client", 0, 60, storage)
 	require.NoError(t, err)
-	require.False(t, result.Allowed)
-	require.Zero(t, result.Remaining)
+	require.False(t, result.allowed)
+	require.Zero(t, result.remaining)
 }
 
 func TestFixedWindowAlgorithmStorageKeyAndTTL(t *testing.T) {
@@ -175,13 +208,12 @@ func TestFixedWindowAlgorithmStorageKeyAndTTL(t *testing.T) {
 
 	ctx := context.Background()
 	storage := &stubStorage{}
-	algorithm := NewFixedWindowAlgorithm()
 
 	windowIdBefore := time.Now().Unix() / int64(window)
-	result, err := algorithm.Check(ctx, "client", 1, window, storage)
+	result, err := checkFixedWindow(ctx, "client", 1, window, storage)
 	windowIdAfter := time.Now().Unix() / int64(window)
 	require.NoError(t, err)
-	require.True(t, result.Allowed)
+	require.True(t, result.allowed)
 	require.Len(t, storage.keys, 1)
 	require.Contains(t, []string{
 		fixedWindowKey("client", windowIdBefore),
@@ -194,9 +226,8 @@ func TestFixedWindowAlgorithmStorageKeyAndTTL(t *testing.T) {
 func TestFixedWindowAlgorithmStorageError(t *testing.T) {
 	storageErr := errors.New("storage unavailable")
 	storage := &stubStorage{incrementErr: storageErr}
-	algorithm := NewFixedWindowAlgorithm()
 
-	result, err := algorithm.Check(context.Background(), "client", 1, 60, storage)
+	result, err := checkFixedWindow(context.Background(), "client", 1, 60, storage)
 	require.Zero(t, result)
 	require.ErrorIs(t, err, storageErr)
 	require.ErrorContains(t, err, "failed to increment count")
@@ -230,26 +261,25 @@ func TestSlidingCounterAlgorithmAllowsUpToLimitWithoutPreviousWindow(t *testing.
 
 	ctx := context.Background()
 	storage := &stubStorage{}
-	algorithm := NewSlidingCounterAlgorithm()
 
 	for wantRemaining := limit - 1; wantRemaining >= 0; wantRemaining-- {
-		result, err := algorithm.Check(ctx, "client", limit, window, storage)
+		result, err := checkSlidingWindowCounter(ctx, "client", limit, window, storage)
 		require.NoError(t, err)
-		require.True(t, result.Allowed)
-		require.Equal(t, limit, result.Limit)
-		require.Equal(t, wantRemaining, result.Remaining)
-		require.Zero(t, result.RetryAfter)
-		assertReset(t, result.Reset, window)
+		require.True(t, result.allowed)
+		require.Equal(t, limit, result.limit)
+		require.Equal(t, wantRemaining, result.remaining)
+		require.Zero(t, result.retryAfter)
+		assertReset(t, result.reset, window)
 	}
 
-	result, err := algorithm.Check(ctx, "client", limit, window, storage)
+	result, err := checkSlidingWindowCounter(ctx, "client", limit, window, storage)
 	require.NoError(t, err)
-	require.False(t, result.Allowed)
-	require.Equal(t, limit, result.Limit)
-	require.Zero(t, result.Remaining)
-	require.Greater(t, result.RetryAfter, 0)
-	require.LessOrEqual(t, result.RetryAfter, window)
-	assertReset(t, result.Reset, window)
+	require.False(t, result.allowed)
+	require.Equal(t, limit, result.limit)
+	require.Zero(t, result.remaining)
+	require.Greater(t, result.retryAfter, 0)
+	require.LessOrEqual(t, result.retryAfter, window)
+	assertReset(t, result.reset, window)
 }
 
 func TestSlidingCounterAlgorithmUsesPreviousWindowCount(t *testing.T) {
@@ -263,13 +293,13 @@ func TestSlidingCounterAlgorithmUsesPreviousWindowCount(t *testing.T) {
 	storage := &stubStorage{}
 	seedStorageCount(t, storage, slidingCounterKey("client", currentWindowID-1), 5)
 
-	result, err := NewSlidingCounterAlgorithm().Check(context.Background(), "client", limit, window, storage)
+	result, err := checkSlidingWindowCounter(context.Background(), "client", limit, window, storage)
 	require.NoError(t, err)
-	require.True(t, result.Allowed)
-	require.Equal(t, limit, result.Limit)
-	require.Equal(t, 4, result.Remaining)
-	require.Zero(t, result.RetryAfter)
-	require.Equal(t, (currentWindowID+1)*int64(time.Second), result.Reset)
+	require.True(t, result.allowed)
+	require.Equal(t, limit, result.limit)
+	require.Equal(t, 4, result.remaining)
+	require.Zero(t, result.retryAfter)
+	require.Equal(t, (currentWindowID+1)*int64(time.Second), result.reset)
 }
 
 func TestSlidingCounterAlgorithmAllowsWeightedCountAtLimit(t *testing.T) {
@@ -283,10 +313,10 @@ func TestSlidingCounterAlgorithmAllowsWeightedCountAtLimit(t *testing.T) {
 	storage := &stubStorage{}
 	seedStorageCount(t, storage, slidingCounterKey("client", currentWindowID-1), limit-1)
 
-	result, err := NewSlidingCounterAlgorithm().Check(context.Background(), "client", limit, window, storage)
+	result, err := checkSlidingWindowCounter(context.Background(), "client", limit, window, storage)
 	require.NoError(t, err)
-	require.True(t, result.Allowed)
-	require.Zero(t, result.Remaining)
+	require.True(t, result.allowed)
+	require.Zero(t, result.remaining)
 }
 
 func TestSlidingCounterAlgorithmDeniesWhenPreviousWindowExceedsLimit(t *testing.T) {
@@ -300,22 +330,22 @@ func TestSlidingCounterAlgorithmDeniesWhenPreviousWindowExceedsLimit(t *testing.
 	storage := &stubStorage{}
 	seedStorageCount(t, storage, slidingCounterKey("client", currentWindowID-1), limit)
 
-	result, err := NewSlidingCounterAlgorithm().Check(context.Background(), "client", limit, window, storage)
+	result, err := checkSlidingWindowCounter(context.Background(), "client", limit, window, storage)
 	require.NoError(t, err)
-	require.False(t, result.Allowed)
-	require.Equal(t, limit, result.Limit)
-	require.Zero(t, result.Remaining)
-	require.Greater(t, result.RetryAfter, 0)
-	require.Equal(t, (currentWindowID+1)*int64(time.Second), result.Reset)
+	require.False(t, result.allowed)
+	require.Equal(t, limit, result.limit)
+	require.Zero(t, result.remaining)
+	require.Greater(t, result.retryAfter, 0)
+	require.Equal(t, (currentWindowID+1)*int64(time.Second), result.reset)
 }
 
 func TestSlidingCounterAlgorithmZeroLimitDeniesFirstRequest(t *testing.T) {
 	stableSecond(t)
 
-	result, err := NewSlidingCounterAlgorithm().Check(context.Background(), "client", 0, 1, &stubStorage{})
+	result, err := checkSlidingWindowCounter(context.Background(), "client", 0, 1, &stubStorage{})
 	require.NoError(t, err)
-	require.False(t, result.Allowed)
-	require.Zero(t, result.Remaining)
+	require.False(t, result.allowed)
+	require.Zero(t, result.remaining)
 }
 
 func TestSlidingCounterAlgorithmStorageKeyAndTTL(t *testing.T) {
@@ -325,21 +355,21 @@ func TestSlidingCounterAlgorithmStorageKeyAndTTL(t *testing.T) {
 	currentWindowID := time.Now().Unix()
 	storage := &stubStorage{}
 
-	result, err := NewSlidingCounterAlgorithm().Check(context.Background(), "client", 1, window, storage)
+	result, err := checkSlidingWindowCounter(context.Background(), "client", 1, window, storage)
 	require.NoError(t, err)
-	require.True(t, result.Allowed)
+	require.True(t, result.allowed)
 	require.Len(t, storage.keys, 1)
 	require.Equal(t, slidingCounterKey("client", currentWindowID), storage.keys[0])
 	require.Equal(t, 2*time.Second, storage.ttls[0])
-	require.Equal(t, (currentWindowID+1)*int64(time.Second), result.Reset)
-	require.Zero(t, result.RetryAfter)
+	require.Equal(t, (currentWindowID+1)*int64(time.Second), result.reset)
+	require.Zero(t, result.retryAfter)
 }
 
 func TestSlidingCounterAlgorithmIncrementError(t *testing.T) {
 	storageErr := errors.New("storage unavailable")
 	storage := &stubStorage{incrementErr: storageErr}
 
-	result, err := NewSlidingCounterAlgorithm().Check(context.Background(), "client", 1, 1, storage)
+	result, err := checkSlidingWindowCounter(context.Background(), "client", 1, 1, storage)
 	require.Zero(t, result)
 	require.ErrorIs(t, err, storageErr)
 	require.ErrorContains(t, err, "failed to increment count")
@@ -349,7 +379,7 @@ func TestSlidingCounterAlgorithmGetError(t *testing.T) {
 	storageErr := errors.New("storage read failed")
 	storage := &stubStorage{getErr: storageErr}
 
-	result, err := NewSlidingCounterAlgorithm().Check(context.Background(), "client", 1, 1, storage)
+	result, err := checkSlidingWindowCounter(context.Background(), "client", 1, 1, storage)
 	require.Zero(t, result)
 	require.ErrorIs(t, err, storageErr)
 	require.ErrorContains(t, err, "failed to get previous window count")
@@ -366,7 +396,7 @@ func TestSlidingCounterAlgorithmParseError(t *testing.T) {
 		time.Minute,
 	))
 
-	result, err := NewSlidingCounterAlgorithm().Check(context.Background(), "client", 10, 1, storage)
+	result, err := checkSlidingWindowCounter(context.Background(), "client", 10, 1, storage)
 	require.Zero(t, result)
 	require.ErrorContains(t, err, "failed to parse int value")
 }
@@ -390,19 +420,18 @@ func TestSlidingLogAlgorithmAllowsUpToLimit(t *testing.T) {
 
 	ctx := context.Background()
 	storage := &stubStorage{}
-	algorithm := NewSlidingLogAlgorithm()
 
 	for wantRemaining := limit - 1; wantRemaining >= 0; wantRemaining-- {
 		before := time.Now()
-		result, err := algorithm.Check(ctx, "client", limit, window, storage)
+		result, err := checkSlidingWindowLog(ctx, "client", limit, window, storage)
 		after := time.Now()
 
 		require.NoError(t, err)
-		require.True(t, result.Allowed)
-		require.Equal(t, limit, result.Limit)
-		require.Equal(t, wantRemaining, result.Remaining)
-		require.Zero(t, result.RetryAfter)
-		assertSlidingLogReset(t, result.Reset, window, before, after)
+		require.True(t, result.allowed)
+		require.Equal(t, limit, result.limit)
+		require.Equal(t, wantRemaining, result.remaining)
+		require.Zero(t, result.retryAfter)
+		assertSlidingLogReset(t, result.reset, window, before, after)
 	}
 }
 
@@ -414,24 +443,23 @@ func TestSlidingLogAlgorithmDeniesAfterLimit(t *testing.T) {
 
 	ctx := context.Background()
 	storage := &stubStorage{}
-	algorithm := NewSlidingLogAlgorithm()
 
 	for range limit {
-		result, err := algorithm.Check(ctx, "client", limit, window, storage)
+		result, err := checkSlidingWindowLog(ctx, "client", limit, window, storage)
 		require.NoError(t, err)
-		require.True(t, result.Allowed)
+		require.True(t, result.allowed)
 	}
 
 	before := time.Now()
-	result, err := algorithm.Check(ctx, "client", limit, window, storage)
+	result, err := checkSlidingWindowLog(ctx, "client", limit, window, storage)
 	after := time.Now()
 
 	require.NoError(t, err)
-	require.False(t, result.Allowed)
-	require.Equal(t, limit, result.Limit)
-	require.Zero(t, result.Remaining)
-	require.Equal(t, window, result.RetryAfter)
-	assertSlidingLogReset(t, result.Reset, window, before, after)
+	require.False(t, result.allowed)
+	require.Equal(t, limit, result.limit)
+	require.Zero(t, result.remaining)
+	require.Equal(t, window, result.retryAfter)
+	assertSlidingLogReset(t, result.reset, window, before, after)
 
 	// Denied requests are not logged.
 	require.Len(t, storage.logs[slidingLogKey("client")], limit)
@@ -440,11 +468,11 @@ func TestSlidingLogAlgorithmDeniesAfterLimit(t *testing.T) {
 func TestSlidingLogAlgorithmZeroLimitDeniesFirstRequest(t *testing.T) {
 	storage := &stubStorage{}
 
-	result, err := NewSlidingLogAlgorithm().Check(context.Background(), "client", 0, 60, storage)
+	result, err := checkSlidingWindowLog(context.Background(), "client", 0, 60, storage)
 	require.NoError(t, err)
-	require.False(t, result.Allowed)
-	require.Zero(t, result.Remaining)
-	require.Equal(t, 60, result.RetryAfter)
+	require.False(t, result.allowed)
+	require.Zero(t, result.remaining)
+	require.Equal(t, 60, result.retryAfter)
 	require.Empty(t, storage.logs[slidingLogKey("client")])
 }
 
@@ -460,18 +488,18 @@ func TestSlidingLogAlgorithmIgnoresExpiredTimestamps(t *testing.T) {
 		},
 	}
 
-	result, err := NewSlidingLogAlgorithm().Check(context.Background(), "client", limit, window, storage)
+	result, err := checkSlidingWindowLog(context.Background(), "client", limit, window, storage)
 	require.NoError(t, err)
-	require.True(t, result.Allowed)
-	require.Zero(t, result.Remaining)
-	require.Zero(t, result.RetryAfter)
+	require.True(t, result.allowed)
+	require.Zero(t, result.remaining)
+	require.Zero(t, result.retryAfter)
 	require.Len(t, storage.logs[slidingLogKey("client")], 1)
 }
 
 func TestSlidingLogAlgorithmUsesNamespacedKey(t *testing.T) {
 	storage := &stubStorage{}
 
-	_, err := NewSlidingLogAlgorithm().Check(context.Background(), "client", 1, 60, storage)
+	_, err := checkSlidingWindowLog(context.Background(), "client", 1, 60, storage)
 	require.NoError(t, err)
 	require.Contains(t, storage.logs, slidingLogKey("client"))
 }
@@ -480,7 +508,7 @@ func TestSlidingLogAlgorithmStorageError(t *testing.T) {
 	storageErr := errors.New("storage unavailable")
 	storage := &stubStorage{countAndLogErr: storageErr}
 
-	result, err := NewSlidingLogAlgorithm().Check(context.Background(), "client", 1, 60, storage)
+	result, err := checkSlidingWindowLog(context.Background(), "client", 1, 60, storage)
 	require.Zero(t, result)
 	require.ErrorIs(t, err, storageErr)
 	require.ErrorContains(t, err, "failed to count and log timestamp")
@@ -488,4 +516,102 @@ func TestSlidingLogAlgorithmStorageError(t *testing.T) {
 
 func TestSlidingLogKey(t *testing.T) {
 	require.Equal(t, "limiter:sliding_log:client", slidingLogKey("client"))
+}
+
+func TestTokenBucketAlgorithmConsumesTokens(t *testing.T) {
+	const capacity = 3
+
+	ctx := context.Background()
+	storage := &stubStorage{}
+
+	for wantRemaining := capacity - 1; wantRemaining >= 0; wantRemaining-- {
+		result, err := checkTokenBucket(ctx, "client", capacity, 0, storage)
+		require.NoError(t, err)
+		require.True(t, result.allowed)
+		require.Equal(t, capacity, result.limit)
+		require.Equal(t, wantRemaining, result.remaining)
+		require.Zero(t, result.retryAfter)
+		require.Zero(t, result.reset)
+	}
+
+	result, err := checkTokenBucket(ctx, "client", capacity, 0, storage)
+	require.NoError(t, err)
+	require.False(t, result.allowed)
+	require.Equal(t, capacity, result.limit)
+	require.Zero(t, result.remaining)
+	require.Zero(t, result.retryAfter)
+	require.Zero(t, result.reset)
+}
+
+func TestTokenBucketAlgorithmRefills(t *testing.T) {
+	storage := &stubStorage{
+		buckets: map[string]tokenBucket{
+			tokenBucketKey("client"): {
+				Tokens:     0,
+				LastRefill: time.Now().Add(-2500 * time.Millisecond),
+			},
+		},
+	}
+
+	result, err := checkTokenBucket(context.Background(), "client", 2, 1, storage)
+	require.NoError(t, err)
+	require.True(t, result.allowed)
+	require.Equal(t, 2, result.limit)
+	require.Equal(t, 1, result.remaining)
+	require.Zero(t, result.retryAfter)
+	require.NotZero(t, result.reset)
+}
+
+func TestTokenBucketAlgorithmDeniesWhenEmpty(t *testing.T) {
+	storage := &stubStorage{
+		buckets: map[string]tokenBucket{
+			tokenBucketKey("client"): {
+				Tokens:     0,
+				LastRefill: time.Now(),
+			},
+		},
+	}
+
+	before := time.Now()
+	result, err := checkTokenBucket(context.Background(), "client", 2, 1, storage)
+	after := time.Now()
+
+	require.NoError(t, err)
+	require.False(t, result.allowed)
+	require.Equal(t, 2, result.limit)
+	require.Zero(t, result.remaining)
+	require.Equal(t, 1, result.retryAfter)
+	require.Greater(t, result.reset, before.UnixNano())
+	require.LessOrEqual(t, result.reset, after.Add(3*time.Second).UnixNano())
+}
+
+func TestTokenBucketAlgorithmZeroCapacityDenies(t *testing.T) {
+	result, err := checkTokenBucket(context.Background(), "client", 0, 1, &stubStorage{})
+	require.NoError(t, err)
+	require.False(t, result.allowed)
+	require.Zero(t, result.limit)
+	require.Zero(t, result.remaining)
+	require.Zero(t, result.retryAfter)
+}
+
+func TestTokenBucketAlgorithmUsesNamespacedKey(t *testing.T) {
+	storage := &stubStorage{}
+
+	_, err := checkTokenBucket(context.Background(), "client", 1, 1, storage)
+	require.NoError(t, err)
+	require.Equal(t, []string{tokenBucketKey("client")}, storage.takeTokenKeys)
+}
+
+func TestTokenBucketAlgorithmStorageError(t *testing.T) {
+	storageErr := errors.New("storage unavailable")
+	storage := &stubStorage{takeTokenErr: storageErr}
+
+	result, err := checkTokenBucket(context.Background(), "client", 1, 1, storage)
+	require.Zero(t, result)
+	require.ErrorIs(t, err, storageErr)
+	require.ErrorContains(t, err, "failed to take token")
+}
+
+func TestTokenBucketKey(t *testing.T) {
+	require.Equal(t, "limiter:token_bucket:client", tokenBucketKey("client"))
 }

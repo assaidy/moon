@@ -12,7 +12,7 @@ import (
 	"github.com/assaidy/moon"
 )
 
-// Storage persists the state used by [Algorithm] implementations.
+// Storage persists the state used by the rate limiting algorithms.
 // Implementations must be safe for concurrent use.
 type Storage interface {
 	// Set stores value under key, replacing any existing value. The entry
@@ -35,6 +35,19 @@ type Storage interface {
 	// includes the new timestamp when logged is true; otherwise it is the
 	// number of timestamps already in the window.
 	CountAndLogTimestamp(ctx context.Context, key string, max int, ttl time.Duration) (int, bool, error)
+
+	// TakeToken atomically refills the token bucket stored under key and, when
+	// at least one token is available, consumes one. capacity is the maximum
+	// number of tokens the bucket holds and refillRate is the number of tokens
+	// added per second; neither may be negative. A missing or expired bucket
+	// starts full.
+	//
+	// A capacity below one never allows a token, and a zero refillRate disables
+	// refilling, so the bucket is consumed once and then never refills.
+	//
+	// It returns the number of tokens remaining and whether one was consumed.
+	// The bucket is refilled and kept up to date even when no token is taken.
+	TakeToken(ctx context.Context, key string, capacity, refillRate float64) (float64, bool, error)
 }
 
 var _ Storage = (*InMemoryStorage)(nil)
@@ -66,8 +79,8 @@ func (me inMemoryStorageItem) expired() bool {
 	return !me.expiresAt.IsZero() && !time.Now().Before(me.expiresAt)
 }
 
-// NewInMemoryStorage returns an empty [uinMemoryStorage]. Cleanup is not
-// started; call [uinMemoryStorage.StartCleanup] to remove expired entries
+// NewInMemoryStorage returns an empty [InMemoryStorage]. Cleanup is not
+// started; call [InMemoryStorage.StartCleanup] to remove expired entries
 // periodically.
 func NewInMemoryStorage() *InMemoryStorage {
 	return &InMemoryStorage{
@@ -171,12 +184,71 @@ func (me *InMemoryStorage) CountAndLogTimestamp(ctx context.Context, key string,
 	return len(filtered), true, nil
 }
 
+type tokenBucket struct {
+	Tokens     float64   `json:"tokens"`
+	LastRefill time.Time `json:"last_refill"`
+}
+
+// TakeToken implements [Storage].
+func (me *InMemoryStorage) TakeToken(ctx context.Context, key string, capacity, refillRate float64) (float64, bool, error) {
+	if capacity < 0 || refillRate < 0 {
+		return 0, false, fmt.Errorf("capacity and refill rate cannot be negative")
+	}
+	if capacity < 1 {
+		// The bucket can never hold a whole token, so no request is allowed.
+		return 0, false, nil
+	}
+
+	me.mu.Lock()
+	defer me.mu.Unlock()
+
+	now := time.Now()
+	bucket := tokenBucket{Tokens: capacity, LastRefill: now}
+	if item, ok := me.items[key]; ok && !item.expired() && len(item.value) > 0 {
+		if err := json.Unmarshal(item.value, &bucket); err != nil {
+			return 0, false, fmt.Errorf("failed to unmarshal token bucket: %w", err)
+		}
+	}
+
+	if elapsed := now.Sub(bucket.LastRefill).Seconds(); elapsed > 0 && refillRate > 0 {
+		bucket.Tokens = min(capacity, bucket.Tokens+elapsed*refillRate)
+	} else {
+		bucket.Tokens = min(capacity, bucket.Tokens)
+	}
+	bucket.LastRefill = now
+
+	allowed := bucket.Tokens >= 1
+	if allowed {
+		bucket.Tokens--
+	}
+
+	value, err := json.Marshal(bucket)
+	if err != nil {
+		return 0, false, fmt.Errorf("failed to marshal token bucket: %w", err)
+	}
+
+	// With a zero refill rate the bucket never recovers, so its state must be
+	// kept forever. Otherwise keep it until it refills back to capacity, at
+	// which point expiring it is equivalent to keeping it.
+	var expiresAt time.Time
+	if refillRate > 0 {
+		ttl := time.Duration((capacity - bucket.Tokens) / refillRate * float64(time.Second))
+		if ttl < 0 {
+			ttl = 0
+		}
+		expiresAt = now.Add(ttl)
+	}
+
+	me.items[key] = inMemoryStorageItem{value: value, expiresAt: expiresAt}
+	return bucket.Tokens, allowed, nil
+}
+
 // StartCleanup starts a background goroutine that periodically removes expired
 // entries. The optional d is the interval between runs and must be positive;
 // when omitted, [time.Minute] is used.
 //
 // Calling StartCleanup while cleanup is already running is a no-op. Cleanup may
-// be restarted after [uinMemoryStorage.StopCleanup]. It panics if more than one
+// be restarted after [InMemoryStorage.StopCleanup]. It panics if more than one
 // interval is provided or the interval is not positive.
 func (me *InMemoryStorage) StartCleanup(d ...time.Duration) {
 	tick := time.Minute
@@ -222,7 +294,7 @@ func (me *InMemoryStorage) StartCleanup(d ...time.Duration) {
 }
 
 // StopCleanup stops the goroutine started by
-// [uinMemoryStorage.StartCleanup] and waits for it to exit. It is a no-op when
+// [InMemoryStorage.StartCleanup] and waits for it to exit. It is a no-op when
 // cleanup is not running.
 func (me *InMemoryStorage) StopCleanup() {
 	me.cleanupMu.Lock()
