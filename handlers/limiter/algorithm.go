@@ -189,7 +189,7 @@ func checkSlidingWindowCounter(ctx context.Context, key string, limit int, windo
 		return result{}, fmt.Errorf("failed to parse int value: %w", err)
 	}
 
-	weightedCount := previousWindowCount*(window-elapsedInCurrentWindow)/window + currentWindowCount
+	weightedCount := weightedPreviousCount(previousWindowCount, window, elapsedInCurrentWindow) + currentWindowCount
 
 	if weightedCount > limit {
 		return result{
@@ -207,6 +207,13 @@ func checkSlidingWindowCounter(ctx context.Context, key string, limit int, windo
 		remaining: limit - weightedCount,
 		reset:     reset,
 	}, nil
+}
+
+// weightedPreviousCount estimates how much of the previous window still
+// overlaps the current one. The result is rounded up so the weighted total
+// never undercounts usage.
+func weightedPreviousCount(previous int, window int, elapsed int) int {
+	return int(math.Ceil(float64(previous) * float64(window-elapsed) / float64(window)))
 }
 
 func slidingCounterKey(key string, windowId int64) string {

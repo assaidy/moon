@@ -413,6 +413,31 @@ func TestSlidingCounterKey(t *testing.T) {
 	require.Equal(t, "limiter:sliding_counter:client:42", slidingCounterKey("client", 42))
 }
 
+func TestWeightedPreviousCount(t *testing.T) {
+	testCases := []struct {
+		name     string
+		previous int
+		window   int
+		elapsed  int
+		want     int
+	}{
+		{name: "no previous requests", previous: 0, window: 60, elapsed: 20, want: 0},
+		{name: "fractional weight rounds up", previous: 5, window: 60, elapsed: 20, want: 4},
+		{name: "whole weight is unchanged", previous: 6, window: 60, elapsed: 30, want: 3},
+		{name: "almost expired rounds up", previous: 1, window: 60, elapsed: 59, want: 1},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			require.Equal(t, testCase.want, weightedPreviousCount(
+				testCase.previous,
+				testCase.window,
+				testCase.elapsed,
+			))
+		})
+	}
+}
+
 func assertSlidingLogReset(t *testing.T, reset int64, window int, before, after time.Time) {
 	t.Helper()
 

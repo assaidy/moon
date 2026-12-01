@@ -181,11 +181,13 @@ The request is denied when the weighted count exceeds `limit`. The result is an
 approximation of a sliding log using constant memory per key. It smooths the
 fixed-window boundary burst without storing every timestamp.
 
-The weighting uses integer arithmetic, so the fractional part is truncated. With
+The previous count is rounded up, so the fractional part is never dropped. With
 5 requests in the previous window and 20 seconds elapsed in a 60-second window,
-the true weight is `5 * 40 / 60 = 3.33`, but the integer result is `3`. As a
-result, `X-RateLimit-Remaining` can report one more request than an exact sliding
-log, and a request at the margin can be allowed that an exact log would deny.
+the true weight is `5 * 40 / 60 = 3.33`, and the handler uses `4`. Because the
+current count and the limit are integers, this makes the allow/deny decision and
+`X-RateLimit-Remaining` match the fractional weighted model. The remaining
+approximation comes from assuming previous requests are spread evenly across
+their window.
 
 `Reset` is the end of the current fixed window. `Retry-After` is the number of
 seconds until that boundary.
