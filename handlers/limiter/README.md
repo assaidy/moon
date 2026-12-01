@@ -174,20 +174,14 @@ the counter for the previous one. The previous count is weighted by how much of
 it still overlaps the current window:
 
 ```text
-weighted = previous * (window - elapsed) / window + current
+weighted = ceil(previous * (window - elapsed) / window) + current
 ```
 
-The request is denied when the weighted count exceeds `limit`. The result is an
-approximation of a sliding log using constant memory per key. It smooths the
-fixed-window boundary burst without storing every timestamp.
-
-The previous count is rounded up, so the fractional part is never dropped. With
-5 requests in the previous window and 20 seconds elapsed in a 60-second window,
-the true weight is `5 * 40 / 60 = 3.33`, and the handler uses `4`. Because the
-current count and the limit are integers, this makes the allow/deny decision and
-`X-RateLimit-Remaining` match the fractional weighted model. The remaining
-approximation comes from assuming previous requests are spread evenly across
-their window.
+The request is denied when the weighted count exceeds `limit`. Rounding the
+previous contribution up keeps the weighted total from undercounting usage. The
+result is an approximation of a sliding log using constant memory per key: it
+assumes previous requests are spread evenly across their window, and it smooths
+the fixed-window boundary burst without storing every timestamp.
 
 `Reset` is the end of the current fixed window. `Retry-After` is the number of
 seconds until that boundary.
