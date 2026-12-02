@@ -115,14 +115,8 @@ func checkSlidingWindowLog(ctx context.Context, key string, limit int, window in
 		// allows a request, so fall back to the full window.
 		retryAfter := window
 		if limit > 0 && !entry.Oldest.IsZero() {
-			elapsed := now.Sub(entry.Oldest)
-			if elapsed < 0 {
-				elapsed = 0
-			}
-			retryAfter = int(math.Ceil((windowDuration - elapsed).Seconds()))
-			if retryAfter < 1 {
-				retryAfter = 1
-			}
+			elapsed := max(now.Sub(entry.Oldest), 0)
+			retryAfter = max(int(math.Ceil((windowDuration - elapsed).Seconds())), 1)
 		}
 
 		return result{

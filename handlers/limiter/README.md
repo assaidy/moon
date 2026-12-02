@@ -15,7 +15,8 @@ in-memory storage. The package also provides a token bucket algorithm for smooth
 rate limiting with burst capacity.
 
 The default storage is per process. It is not shared between instances and is
-lost on restart; provide a shared `Storage` when running more than one instance.
+lost on restart. For multiple instances, use the built-in `RedisStorage` or
+provide another shared `Storage`. See [Storage](#storage).
 
 ## Installation
 
@@ -394,6 +395,9 @@ The hooks tie cleanup to the application lifecycle and run after services have
 started, so a custom storage can also read dependencies there. See
 [Hooks](../../README.md#hooks) for the full lifecycle.
 
+Use [Redis storage](#redis-storage) instead when several app instances must
+share rate limit state.
+
 Default: a new `InMemoryStorage` with cleanup started.
 
 ### `WithResponseHeaders`
@@ -492,8 +496,13 @@ and drops expired entries lazily when they are accessed.
 
 ```go
 storage := limiter.NewInMemoryStorage()
-storage.StartCleanup() // optional background cleanup, every minute by default
-defer storage.StopCleanup()
+
+app.OnPreServerStart(func(*moon.DependencyContainer) {
+    storage.StartCleanup() // optional background cleanup, every minute by default
+})
+app.OnPostServerShutdown(func(*moon.DependencyContainer) {
+    storage.StopCleanup()
+})
 ```
 
 `StartCleanup` accepts an optional interval:
@@ -508,15 +517,37 @@ already running is a no-op, and `StopCleanup` is a no-op when cleanup is not
 running.
 
 In-memory state is local to one process. Multiple instances each enforce their
-own limits, and all state is lost on restart. Use a shared `Storage`
-implementation backed by a database or cache when limits must be global.
+own limits, and all state is lost on restart. Use Redis storage or another
+shared `Storage` implementation when limits must be global.
 
-### Distributed storage
+### Redis storage
 
-A shared storage implementation must preserve the same atomicity guarantees and
-the same TTL semantics. For example, a Redis-backed `Increment` should use an
+`RedisStorage` is the built-in shared `Storage`. It keeps rate limit state in
+Redis, so every app instance using the same Redis server enforces the same
+limits.
+
+Create it with `NewRedisStorage`, then call `SetClient` before the handler uses
+it. When the Redis client comes from a service, set it in `OnPreServerStart`,
+which runs after services have started:
+
+```go
+storage := limiter.NewRedisStorage()
+
+app.OnPreServerStart(func(dependencies *moon.DependencyContainer) {
+    storage.SetClient(dependencies.Get[*redis.Client]())
+})
+
+app.UseAll(limiter.New(limiter.WithStorage(storage)))
+```
+
+`SetClient` must be called before the storage is used.
+
+### Custom distributed storage
+
+A custom shared storage implementation must preserve the same atomicity
+guarantees and the same TTL semantics. For example, an `Increment` should use an
 atomic increment with expiry, and `TakeToken` should run as a single atomic
-script.
+operation.
 
 State keys are internal to the package and namespaced by algorithm. Do not rely
 on their format across versions; use the exported `Storage` methods only.
@@ -689,6 +720,11 @@ type InMemoryStorage struct { /* ... */ }
 func NewInMemoryStorage() *InMemoryStorage
 func (s *InMemoryStorage) StartCleanup(d ...time.Duration)
 func (s *InMemoryStorage) StopCleanup()
+
+type RedisStorage struct { /* ... */ }
+
+func NewRedisStorage() *RedisStorage
+func (s *RedisStorage) SetClient(client *redis.Client)
 ```
 
 Options:
@@ -712,7 +748,10 @@ func WithResponseHeaders(b bool) Option
 ## Limitations
 
 - The default storage is in-memory, per process and not durable. It is not shared
-  between instances or preserved across restarts.
+  between instances or preserved across restarts. Use `RedisStorage` for shared
+  state.
+- `RedisStorage` depends on a reachable Redis server. Storage errors fail
+  requests instead of falling back to in-memory state.
 - The handler only enforces limits. It does not authenticate clients, block
   abusive accounts, or produce audit logs.
 - The sliding window counter is an approximation. Its weighted count truncates

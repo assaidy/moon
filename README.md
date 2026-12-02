@@ -1030,10 +1030,9 @@ app.UseAll(limiter.New(limiter.WithStorage(storage)))
 Because `OnPreServerStart` runs after services start, it can also inject
 dependencies that a service registered:
 
-<!-- TODO: use the limiter redis storage implementation after adding it to. -->
 ```go
 // Your Redis service registers *redis.Client when it starts.
-storage := NewRedisStorage() // your limiter.Storage implementation
+storage := limiter.NewRedisStorage()
 
 app.OnPreServerStart(func(dependencies *moon.DependencyContainer) {
     storage.SetClient(dependencies.Get[*redis.Client]())

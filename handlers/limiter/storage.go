@@ -3,13 +3,16 @@ package limiter
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
 	"sync"
 	"time"
+	"uuid"
 
 	"github.com/assaidy/moon"
+	"github.com/redis/go-redis/v9"
 )
 
 // Storage persists the state used by the rate limiting algorithms.
@@ -64,7 +67,10 @@ type TimestampLogResult struct {
 	Oldest time.Time
 }
 
-var _ Storage = (*InMemoryStorage)(nil)
+var (
+	_ Storage = (*InMemoryStorage)(nil)
+	_ Storage = (*RedisStorage)(nil)
+)
 
 // InMemoryStorage is an in-memory [Storage].
 //
@@ -255,9 +261,7 @@ func (me *InMemoryStorage) TakeToken(ctx context.Context, key string, capacity, 
 	var expiresAt time.Time
 	if refillRate > 0 {
 		ttl := time.Duration((capacity - bucket.Tokens) / refillRate * float64(time.Second))
-		if ttl < 0 {
-			ttl = 0
-		}
+		ttl = max(0, ttl)
 		expiresAt = now.Add(ttl)
 	}
 
@@ -334,3 +338,231 @@ func (me *InMemoryStorage) StopCleanup() {
 	close(stop)
 	<-done
 }
+
+type RedisStorage struct {
+	client *redis.Client
+}
+
+func NewRedisStorage() *RedisStorage {
+	return &RedisStorage{}
+}
+
+func (me *RedisStorage) SetClient(client *redis.Client) {
+	me.client = client
+}
+
+// Set implements [Storage].
+func (me *RedisStorage) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	if key == "" {
+		return nil
+	}
+	if ttl == 0 {
+		return nil
+	}
+	if ttl < 0 {
+		ttl = 0
+	}
+	return me.client.Set(ctx, key, value, ttl).Err()
+}
+
+// Get implements [Storage].
+func (me *RedisStorage) Get(ctx context.Context, key string) ([]byte, error) {
+	if key == "" {
+		return nil, nil
+	}
+	result, err := me.client.Get(ctx, key).Result()
+	if errors.Is(err, redis.Nil) {
+		return nil, nil
+	}
+	return []byte(result), err
+}
+
+// Increment implements [Storage].
+func (me *RedisStorage) Increment(ctx context.Context, key string, ttl time.Duration) (int, error) {
+	if key == "" {
+		return 0, nil
+	}
+	if ttl == 0 {
+		return 1, nil
+	}
+
+	ttlMs := int64(-1)
+	if ttl > 0 {
+		ttlMs = ttl.Milliseconds()
+	}
+
+	result, err := incrementScript.Run(ctx, me.client, []string{key}, ttlMs).Int()
+	if err != nil {
+		return 0, err
+	}
+	return result, nil
+}
+
+var incrementScript = redis.NewScript(`
+	local value = redis.call("incr", KEYS[1])
+	local ttl = tonumber(ARGV[1])
+	if ttl < 0 then
+		redis.call("PERSIST", KEYS[1])
+	else
+		redis.call("PEXPIRE", KEYS[1], ttl)
+	end
+	return value
+`)
+
+// CountAndLogTimestamp implements [Storage].
+func (me *RedisStorage) CountAndLogTimestamp(ctx context.Context, key string, max int, ttl time.Duration) (TimestampLogResult, error) {
+	ttlMicro := ttl.Microseconds()
+	if ttl > 0 && ttl%time.Microsecond != 0 {
+		ttlMicro++
+	}
+	ttlMs := ttl.Milliseconds()
+	if ttl > 0 && ttl%time.Millisecond != 0 {
+		ttlMs++
+	}
+
+	result, err := countAndLogTimestampScript.Run(
+		ctx,
+		me.client,
+		[]string{key},
+		max,
+		ttlMicro,
+		uuid.New().String(),
+		ttlMs,
+	).Int64Slice()
+	if err != nil {
+		return TimestampLogResult{}, err
+	}
+
+	logResult := TimestampLogResult{
+		Count:  int(result[0]),
+		Logged: result[1] == 1,
+	}
+	if result[2] != 0 {
+		logResult.Oldest = time.UnixMicro(result[2])
+	}
+	return logResult, nil
+}
+
+var countAndLogTimestampScript = redis.NewScript(`
+	local key = KEYS[1]
+	local max = tonumber(ARGV[1])
+	local ttlMicro = tonumber(ARGV[2])
+	local member = ARGV[3]
+	local ttlMs = ARGV[4]
+
+	-- get the current Redis server time in microseconds.
+	local time = redis.call("TIME")
+	local now = tonumber(time[1]) * 1000000 + tonumber(time[2])
+	local start = now - ttlMicro
+
+	-- remove timestamps outside the sliding window.
+	redis.call("ZREMRANGEBYSCORE", key, "-inf", start)
+
+	-- check the number of timestamps remaining.
+	local count = redis.call("ZCARD", key)
+	if count >= max then
+		local oldest = redis.call("ZRANGE", key, 0, 0, "WITHSCORES")
+		local oldestTimestamp = 0
+		if #oldest > 0 then
+			oldestTimestamp = tonumber(oldest[2])
+		end
+		return {count, 0, oldestTimestamp}
+	end
+
+	-- log the current timestamp.
+	redis.call("ZADD", key, now, member)
+
+	-- refresh the key expiration.
+	redis.call("PEXPIRE", key, ttlMs)
+
+	-- retrieve the oldest timestamp.
+	local oldest = redis.call("ZRANGE", key, 0, 0, "WITHSCORES")
+
+	return {count+1, 1, tonumber(oldest[2])}
+`)
+
+// TakeToken implements [Storage].
+func (me *RedisStorage) TakeToken(ctx context.Context, key string, capacity float64, refillRate float64) (float64, bool, error) {
+	if capacity < 0 || refillRate < 0 {
+		return 0, false, fmt.Errorf("capacity and refill rate cannot be negative")
+	}
+	if capacity < 1 {
+		// The bucket can never hold a whole token, so no request is allowed.
+		return 0, false, nil
+	}
+
+	result, err := takeTokenScript.Run(ctx, me.client, []string{key}, capacity, refillRate).Slice()
+	if err != nil {
+		return 0, false, err
+	}
+	if len(result) != 2 {
+		return 0, false, fmt.Errorf("unexpected token bucket result length: %d", len(result))
+	}
+
+	value, ok := result[0].(string)
+	if !ok {
+		return 0, false, fmt.Errorf("unexpected token bucket value type: %T", result[0])
+	}
+	tokens, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return 0, false, fmt.Errorf("failed to parse token bucket value: %w", err)
+	}
+
+	allowed, ok := result[1].(int64)
+	if !ok {
+		return 0, false, fmt.Errorf("unexpected token bucket allowed type: %T", result[1])
+	}
+	return tokens, allowed == 1, nil
+}
+
+var takeTokenScript = redis.NewScript(`
+	local key = KEYS[1]
+	local capacity = tonumber(ARGV[1])
+	local refillRate = tonumber(ARGV[2])
+
+	-- get the current Redis server time in microseconds.
+	local time = redis.call("TIME")
+	local now = tonumber(time[1]) * 1000000 + tonumber(time[2])
+
+	local tokens = capacity
+	local lastRefill = now
+	local stored = redis.call("HMGET", key, "tokens", "last_refill")
+	if stored[1] and stored[2] then
+		tokens = tonumber(stored[1])
+		lastRefill = tonumber(stored[2])
+		if not tokens or not lastRefill then
+			return redis.error_reply("invalid token bucket state")
+		end
+	end
+
+	if refillRate > 0 and now > lastRefill then
+		tokens = math.min(capacity, tokens + (now - lastRefill) / 1000000 * refillRate)
+	else
+		tokens = math.min(capacity, tokens)
+	end
+
+	local allowed = 0
+	if tokens >= 1 then
+		tokens = tokens - 1
+		allowed = 1
+	end
+
+	redis.call("HSET", key, "tokens", string.format("%.17g", tokens), "last_refill", now)
+
+	-- with a zero refill rate the bucket never recovers, so its state must be
+	-- kept forever. otherwise keep it until it refills back to capacity, at
+	-- which point expiring it is equivalent to keeping it.
+	if refillRate > 0 then
+		local ttlMs = math.ceil((capacity - tokens) / refillRate * 1000)
+		if ttlMs < 1 then
+			ttlMs = 1
+		end
+		redis.call("PEXPIRE", key, ttlMs)
+	else
+		redis.call("PERSIST", key)
+	end
+
+	return {string.format("%.17g", tokens), allowed}
+`)
+
+// TODO: add postgres storage
