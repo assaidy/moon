@@ -1,6 +1,8 @@
 package moon
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -41,6 +43,38 @@ func TestHooks_RegistrationPanicsOnNil(t *testing.T) {
 	require.PanicsWithValue(t, "hook func cannot be nil", func() {
 		app.OnPostServerShutdown(nil)
 	})
+	require.PanicsWithValue(t, "hook func cannot be nil", func() {
+		app.OnPreTest(nil)
+	})
+	require.PanicsWithValue(t, "hook func cannot be nil", func() {
+		app.OnPostTest(nil)
+	})
+}
+
+func TestHooks_TestLifecycle(t *testing.T) {
+	app := New()
+
+	var mu sync.Mutex
+	var order []string
+	record := func(phase string) {
+		mu.Lock()
+		defer mu.Unlock()
+		order = append(order, phase)
+	}
+
+	app.OnPreTest(func(*DependencyContainer) { record("pre test") })
+	app.OnPostTest(func(*DependencyContainer) { record("post test") })
+	app.Map(http.MethodGet, "/", func(ctx *Context) error {
+		record("handler")
+		return ctx.WriteStatus(http.StatusOK)
+	})
+
+	response := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+	require.Equal(t, http.StatusOK, response.StatusCode)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []string{"pre test", "handler", "post test"}, order)
 }
 
 func TestHooks_LifecycleOrder(t *testing.T) {

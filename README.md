@@ -989,6 +989,8 @@ app.OnPreAppStart(func(dependencies *moon.DependencyContainer) { ... })
 app.OnPreServerStart(func(dependencies *moon.DependencyContainer) { ... })
 app.OnPostServerShutdown(func(dependencies *moon.DependencyContainer) { ... })
 app.OnPostAppShutdown(func(dependencies *moon.DependencyContainer) { ... })
+app.OnPreTest(func(dependencies *moon.DependencyContainer) { ... })
+app.OnPostTest(func(dependencies *moon.DependencyContainer) { ... })
 ```
 
 | Hook | Runs | Use for |
@@ -997,6 +999,8 @@ app.OnPostAppShutdown(func(dependencies *moon.DependencyContainer) { ... })
 | `OnPreServerStart` | In `Start`, after services start and the listener is bound, before serving. | Connecting pre-built resources to service dependencies. |
 | `OnPostServerShutdown` | In `Shutdown`, after the HTTP server stops, before services stop. | Stopping background work while service dependencies are still available. |
 | `OnPostAppShutdown` | In `Shutdown`, after services stop. | App-level cleanup using dependencies that services do not own. |
+| `OnPreTest` | In `Test`, before the request runs. | Preparing resources when the app is not started. |
+| `OnPostTest` | In `Test`, after the request runs. | Cleaning up resources prepared for the test request. |
 
 The full lifecycle order is:
 
@@ -1005,8 +1009,15 @@ OnPreAppStart -> services start -> OnPreServerStart -> serving
 -> OnPostServerShutdown -> services stop -> OnPostAppShutdown
 ```
 
+`OnPreTest` and `OnPostTest` are separate from the app lifecycle and run around
+each `App.Test` call:
+
+```text
+OnPreTest -> handler chain -> OnPostTest
+```
+
 Hooks registered with the same method run synchronously in registration order.
-They return no error, so a panic propagates to `Start` or `Shutdown`.
+They return no error, so a panic propagates to `Start`, `Shutdown` or `Test`.
 Registering a nil hook panics.
 
 Hooks are not a replacement for [Services](#services). Prefer a service when the
@@ -1025,6 +1036,18 @@ app.OnPostServerShutdown(func(*moon.DependencyContainer) {
 })
 
 app.UseAll(limiter.New(limiter.WithStorage(storage)))
+```
+
+`App.Test` does not call `Start` or `Shutdown`, so server hooks do not run for
+it. Use test hooks to prepare and clean up the same resources per request:
+
+```go
+app.OnPreTest(func(*moon.DependencyContainer) {
+    storage.StartCleanup(30 * time.Second)
+})
+app.OnPostTest(func(*moon.DependencyContainer) {
+    storage.StopCleanup()
+})
 ```
 
 Because `OnPreServerStart` runs after services start, it can also inject

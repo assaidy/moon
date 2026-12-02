@@ -50,9 +50,33 @@ func (me *App) OnPostServerShutdown(f func(*DependencyContainer)) {
 	me.postServerShutdownHooks = append(me.postServerShutdownHooks, f)
 }
 
+// OnPreTest registers f to run in [App.Test] before the request is dispatched.
+// It runs on every Test call and receives the app's [DependencyContainer], so
+// resources normally started by [App.Start] can be prepared without starting
+// the app.
+//
+// It panics when f is nil.
+func (me *App) OnPreTest(f func(*DependencyContainer)) {
+	Assert(f != nil, "hook func cannot be nil")
+	me.preTestHooks = append(me.preTestHooks, f)
+}
+
+// OnPostTest registers f to run in [App.Test] after the request is dispatched.
+// It runs on every Test call and receives the app's [DependencyContainer], so
+// resources prepared by [App.OnPreTest] can be cleaned up.
+//
+// It panics when f is nil.
+func (me *App) OnPostTest(f func(*DependencyContainer)) {
+	Assert(f != nil, "hook func cannot be nil")
+	me.postTestHooks = append(me.postTestHooks, f)
+}
+
 // runHooks calls hooks in registration order, with the app's dependency
 // container, logging the start and end of the phase.
 func (me *App) runHooks(phase string, hooks []func(*DependencyContainer)) {
+	if len(hooks) == 0 {
+		return
+	}
 	me.options.logger.Info("running hooks", "phase", phase, "count", len(hooks))
 	for _, hook := range hooks {
 		hook(me.dependencies)

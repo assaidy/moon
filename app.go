@@ -33,6 +33,8 @@ type App struct {
 	postAppShutdownHooks    []func(*DependencyContainer)
 	preServerStartHooks     []func(*DependencyContainer)
 	postServerShutdownHooks []func(*DependencyContainer)
+	preTestHooks            []func(*DependencyContainer)
+	postTestHooks           []func(*DependencyContainer)
 
 	rleMutex sync.RWMutex
 
@@ -437,6 +439,8 @@ func WithPassLocalsToContext(b bool) AppOption {
 // Services are not started automatically. When handlers depend on dependencies
 // registered by services, start them explicitly with [App.StartServices] and
 // stop them with [App.StopServices], e.g. TestMain or t.Cleanup setups.
+// [App.OnPreTest] and [App.OnPostTest] run around every Test call for resources
+// that would otherwise be started and stopped by [App.Start] and [App.Shutdown].
 // [Context.GetDependency] panics for dependencies that services register only
 // after they start:
 //
@@ -446,6 +450,9 @@ func WithPassLocalsToContext(b bool) AppOption {
 //	t.Cleanup(app.StopServices)
 //	resp := app.Test(req)
 func (me *App) Test(request *http.Request) *http.Response {
+	me.runHooks("pre test", me.preTestHooks)
+	defer me.runHooks("post test", me.postTestHooks)
+
 	recorder := httptest.NewRecorder()
 	me.httpServer.Handler.ServeHTTP(recorder, request)
 	return recorder.Result()
