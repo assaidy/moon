@@ -14,6 +14,8 @@ import (
 // listens and serves HTTP. It returns [ErrFailedToStartServices] when
 // any service fails to start, and nil after a graceful [App.Shutdown].
 func (me *App) Start() error {
+	me.runHooks("pre app start", me.preAppStartHooks)
+
 	if err := me.StartServices(); err != nil {
 		return ErrFailedToStartServices
 	}
@@ -31,6 +33,8 @@ func (me *App) Start() error {
 	if err != nil {
 		return err
 	}
+
+	me.runHooks("pre server start", me.preServerStartHooks)
 
 	me.options.logger.Info("starting server", "address", address)
 	if me.options.useTls {
@@ -83,8 +87,6 @@ func ignoreErrServerClosed(err error) error {
 // Shutdown gracefully shuts down the http server, then stops all started
 // services (see [App.StopServices]).
 func (me *App) Shutdown() error {
-	defer me.StopServices()
-
 	ctx := context.Background()
 	if me.options.shutdownTimeout > 0 {
 		var cancel context.CancelFunc
@@ -93,5 +95,11 @@ func (me *App) Shutdown() error {
 	}
 
 	me.options.logger.Info("shutting down server")
-	return me.httpServer.Shutdown(ctx)
+	err := me.httpServer.Shutdown(ctx)
+
+	me.runHooks("post server shutdown", me.postServerShutdownHooks)
+	me.StopServices()
+	me.runHooks("post app shutdown", me.postAppShutdownHooks)
+
+	return err
 }

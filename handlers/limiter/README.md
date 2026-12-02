@@ -379,11 +379,20 @@ persistence:
 
 ```go
 storage := limiter.NewInMemoryStorage()
-storage.StartCleanup(30 * time.Second)
-defer storage.StopCleanup()
+
+app.OnPreServerStart(func(*moon.DependencyContainer) {
+    storage.StartCleanup(30 * time.Second)
+})
+app.OnPostServerShutdown(func(*moon.DependencyContainer) {
+    storage.StopCleanup()
+})
 
 app.UseAll(limiter.New(limiter.WithStorage(storage)))
 ```
+
+The hooks tie cleanup to the application lifecycle and run after services have
+started, so a custom storage can also read dependencies there. See
+[Hooks](../../README.md#hooks) for the full lifecycle.
 
 Default: a new `InMemoryStorage` with cleanup started.
 

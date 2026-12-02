@@ -29,6 +29,11 @@ type App struct {
 	dependencies *DependencyContainer
 	services     []serviceInfo
 
+	preAppStartHooks        []func(*DependencyContainer)
+	postAppShutdownHooks    []func(*DependencyContainer)
+	preServerStartHooks     []func(*DependencyContainer)
+	postServerShutdownHooks []func(*DependencyContainer)
+
 	rleMutex sync.RWMutex
 
 	options appOptions

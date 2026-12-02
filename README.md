@@ -40,6 +40,7 @@ built-in handlers, while keeping every moving part visible in ordinary Go code.
     - [Context as `context.Context`](#context-as-contextcontext)
   - [Dependencies](#dependencies)
   - [Services](#services)
+  - [Hooks](#hooks)
   - [Errors](#errors)
     - [The `Error` type](#the-error-type)
     - [Default error handler](#default-error-handler)
@@ -975,6 +976,76 @@ t.Cleanup(app.StopServices)
 
 resp := app.Test(httptest.NewRequest(http.MethodGet, "/users", nil))
 ```
+
+### Hooks
+
+Hooks run callbacks at fixed points of the application lifecycle. Every hook
+receives the app's `*moon.DependencyContainer`, which makes hooks useful for
+resources created before the app was configured and for connecting those
+resources to dependencies registered by the app or its services.
+
+```go
+app.OnPreAppStart(func(dependencies *moon.DependencyContainer) { ... })
+app.OnPreServerStart(func(dependencies *moon.DependencyContainer) { ... })
+app.OnPostServerShutdown(func(dependencies *moon.DependencyContainer) { ... })
+app.OnPostAppShutdown(func(dependencies *moon.DependencyContainer) { ... })
+```
+
+| Hook | Runs | Use for |
+| --- | --- | --- |
+| `OnPreAppStart` | In `Start`, before services start. | Setup that services or handlers depend on. |
+| `OnPreServerStart` | In `Start`, after services start and the listener is bound, before serving. | Connecting pre-built resources to service dependencies. |
+| `OnPostServerShutdown` | In `Shutdown`, after the HTTP server stops, before services stop. | Stopping background work while service dependencies are still available. |
+| `OnPostAppShutdown` | In `Shutdown`, after services stop. | App-level cleanup using dependencies that services do not own. |
+
+The full lifecycle order is:
+
+```text
+OnPreAppStart -> services start -> OnPreServerStart -> serving
+-> OnPostServerShutdown -> services stop -> OnPostAppShutdown
+```
+
+Hooks registered with the same method run synchronously in registration order.
+They return no error, so a panic propagates to `Start` or `Shutdown`.
+Registering a nil hook panics.
+
+Hooks are not a replacement for [Services](#services). Prefer a service when the
+app can own the resource from construction through shutdown. Use a hook when the
+value must be constructed before the app exists, or when it is constructed
+outside the app and passed to a handler or middleware:
+
+```go
+storage := limiter.NewInMemoryStorage()
+
+app.OnPreServerStart(func(*moon.DependencyContainer) {
+    storage.StartCleanup(30 * time.Second)
+})
+app.OnPostServerShutdown(func(*moon.DependencyContainer) {
+    storage.StopCleanup()
+})
+
+app.UseAll(limiter.New(limiter.WithStorage(storage)))
+```
+
+Because `OnPreServerStart` runs after services start, it can also inject
+dependencies that a service registered:
+
+<!-- TODO: use the limiter redis storage implementation after adding it to. -->
+```go
+// Your Redis service registers *redis.Client when it starts.
+storage := NewRedisStorage() // your limiter.Storage implementation
+
+app.OnPreServerStart(func(dependencies *moon.DependencyContainer) {
+    storage.SetClient(dependencies.Get[*redis.Client]())
+})
+
+app.UseAll(limiter.New(limiter.WithStorage(storage)))
+```
+
+If the dependency is registered with `App.AddDependency` before starting, use
+`OnPreAppStart` instead. Use `OnPostServerShutdown` rather than
+`OnPostAppShutdown` when cleanup needs service dependencies, because services
+have already removed theirs by the time `OnPostAppShutdown` runs.
 
 ### Errors
 
